@@ -8,7 +8,6 @@ bin = @["main=auto-editor"]
 
 # Dependencies
 requires "nim >= 2.2.2"
-requires "nimcrypto == 0.7.3"
 
 # Tasks
 import std/[os, strutils, strformat, sequtils]
@@ -19,6 +18,8 @@ let disableHevc = getEnv("DISABLE_HEVC").len > 0
 let enableWhisper = getEnv("DISABLE_WHISPER").len == 0
 let enableVpl = getEnv("DISABLE_VPL").len == 0
 let enableLibass = getEnv("DISABLE_LIBASS").len == 0
+# Off unless asked for: only the GUI app writes WebP.
+let enableWebp = getEnv("ENABLE_WEBP").len > 0
 
 let
   nativeBuildPath = absolutePath("build")
@@ -136,25 +137,25 @@ type Package = object
 
 let nvheaders = Package(
   name: "nv-codec-headers",
-  sourceUrl: "https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n13.0.19.0.tar.gz",
-  sha256: "86d15d1a7c0ac73a0eafdfc57bebfeba7da8264595bf531cf4d8db1c22940116",
+  sourceUrl: "https://github.com/FFmpeg/nv-codec-headers/archive/refs/tags/n13.0.19.1.tar.gz",
+  sha256: "c293161bd92dac53f2f8fab08abcd4f96773c3644a57b23c2260b4be2311ab2f",
 )
 let amfheaders = Package(
   name: "amf-headers",
-  sourceUrl: "https://github.com/GPUOpen-LibrariesAndSDKs/AMF/archive/refs/tags/v1.5.2.tar.gz",
-  sha256: "8a70b6dc85261e6e6e57769bd81ac1e09c0a4c96bbd5e358ffbc2dee51e8e50a",
+  sourceUrl: "https://github.com/GPUOpen-LibrariesAndSDKs/AMF/archive/refs/tags/v1.5.3.tar.gz",
+  sha256: "eb7d7d14c239117478f229cf174dc359fa2ba1e0817a7cb16277cc5251709f0f",
   ffFlag: "--enable-amf",
 )
 let alsa = Package(
   name: "alsa-lib",
-  sourceUrl: "https://www.alsa-project.org/files/pub/lib/alsa-lib-1.2.14.tar.bz2",
-  sha256: "be9c88a0b3604367dd74167a2b754a35e142f670292ae47a2fdef27a2ee97a32",
+  sourceUrl: "https://www.alsa-project.org/files/pub/lib/alsa-lib-1.2.16.1.tar.bz2",
+  sha256: "f740db7f488255944ffd4428416ee3390a96742856916433df468c281436480e",
   buildArguments: @["--disable-python"],
 )
 let libvpl = Package(
   name: "libvpl",
-  sourceUrl: "https://github.com/intel/libvpl/archive/refs/tags/v2.16.0.tar.gz",
-  sha256: "d60931937426130ddad9f1975c010543f0da99e67edb1c6070656b7947f633b6",
+  sourceUrl: "https://github.com/intel/libvpl/archive/refs/tags/v2.17.0.tar.gz",
+  sha256: "4de3e2faf1e8307fb282e4a43f443191810f6a6b0a484fffa7995ba1c814c6ec",
   buildSystem: "cmake",
   buildArguments: @[
     "-DINSTALL_LIB=ON",
@@ -193,8 +194,8 @@ let vpx = Package(
 )
 let dav1d = Package(
   name: "dav1d",
-  sourceUrl: "https://code.videolan.org/videolan/dav1d/-/archive/1.5.4/dav1d-1.5.4.tar.bz2",
-  sha256: "2abfb0c89212e6e4733a54e0ae509ec00a5b845a6360946f918806e14aedb011",
+  sourceUrl: "https://code.videolan.org/videolan/dav1d/-/archive/1.5.5/dav1d-1.5.5.tar.bz2",
+  sha256: "afc5378daba30eafd11d7b4f0ec863270d7b175f38393a2e1e0ff76f3a45c8b9",
   buildSystem: "meson",
   buildArguments: @["-Denable_docs=false", "-Denable_tools=false",
     "-Denable_examples=false", "-Denable_tests=false"],
@@ -210,8 +211,8 @@ let svtav1 = Package(
 )
 let whisper = Package(
   name: "whisper",
-  sourceUrl: "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.5.tar.gz",
-  sha256: "ff1a9053feb509ff9d7729703355541ae9690073a6b1c40eb692c962e0dc1720",
+  sourceUrl: "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.6.tar.gz",
+  sha256: "7ab15dc88022d2425ad94dcffd8abbf1b6d7018089b4e48d6b40780738e0b445",
   buildSystem: "cmake",
   buildArguments: @[
     "-DGGML_NATIVE=OFF", # Favor portability, don't use native CPU instructions
@@ -229,8 +230,8 @@ let whisper = Package(
 )
 let x264 = Package(
   name: "x264",
-  sourceUrl: "https://code.videolan.org/videolan/x264/-/archive/b35605ace3ddf7c1a5d67a2eb553f034aef41d55/x264-b35605ace3ddf7c1a5d67a2eb553f034aef41d55.tar.bz2",
-  sha256: "6eeb82934e69fd51e043bd8c5b0d152839638d1ce7aa4eea65a3fedcf83ff224",
+  sourceUrl: "https://code.videolan.org/videolan/x264/-/archive/0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee/x264-0480cb05fa188d37ae87e8f4fd8f1aea3711f7ee.tar.bz2",
+  sha256: "f05c59f2e83d494c36307025dca2d3afc6b4d185f3a3453d06cc4fecd7094057",
   buildArguments: "--disable-cli --disable-lsmash --disable-swscale --disable-ffms --disable-opencl --enable-strip".split(" "),
   ffFlag: "--enable-libx264",
 )
@@ -243,8 +244,8 @@ let x265 = Package(
 )
 let zlib = Package(
   name: "zlib",
-  sourceUrl: "https://zlib.net/zlib-1.3.2.tar.gz",
-  sha256: "bb329a0a2cd0274d05519d61c667c062e06990d72e125ee2dfa8de64f0119d16",
+  sourceUrl: "https://zlib.net/fossils/zlib-1.4.tar.gz",
+  sha256: "02dd159783677a749c04adbdd02b55b8a2bcc7e054f51b76b549199a916ad584",
   ffFlag: "--enable-zlib",
 )
 let freetype = Package(
@@ -259,15 +260,15 @@ let freetype = Package(
 )
 let fribidi = Package(
   name: "fribidi",
-  sourceUrl: "https://github.com/fribidi/fribidi/releases/download/v1.0.16/fribidi-1.0.16.tar.xz",
-  sha256: "1b1cde5b235d40479e91be2f0e88a309e3214c8ab470ec8a2744d82a5a9ea05c",
+  sourceUrl: "https://github.com/fribidi/fribidi/releases/download/v1.0.18/fribidi-1.0.18.tar.xz",
+  sha256: "1de5e8073d035388b71d0b2d452b1da1f8caeea8a7702997b401fe1b6250727f",
   buildSystem: "meson",
   buildArguments: @["-Ddocs=false", "-Dbin=false", "-Dtests=false"],
 )
 let harfbuzz = Package(
   name: "harfbuzz",
-  sourceUrl: "https://github.com/harfbuzz/harfbuzz/releases/download/15.0.0/harfbuzz-15.0.0.tar.xz",
-  sha256: "968536e9abd782f07f7954044c0c4020199fcdd39b41d221ec42d2a3be4a44df",
+  sourceUrl: "https://github.com/harfbuzz/harfbuzz/releases/download/15.2.0/harfbuzz-15.2.0.tar.xz",
+  sha256: "e2ec49090744383cdbe7df808c1cedaafba06a97be8dc4211fe546ba585f12cb",
   buildSystem: "meson",
   buildArguments: @["--auto-features=disabled", "-Dtests=disabled",
     "-Ddocs=disabled", "-Dutilities=disabled", "-Dintrospection=disabled",
@@ -276,8 +277,8 @@ let harfbuzz = Package(
 )
 let libunibreak = Package(
   name: "libunibreak",
-  sourceUrl: "https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0/libunibreak-8.0.tar.gz",
-  sha256: "9c4fad6e517338a098373acc9f35579ae2c325e6446666fb9ac2666ba15ceba4",
+  sourceUrl: "https://github.com/adah1972/libunibreak/releases/download/libunibreak_8_0_1/libunibreak-8.0.1.tar.gz",
+  sha256: "ac0dcc96c395bc86ff7f86f6b91d8b45bc8c39db775f3f1e73f947a11520737b",
 )
 let libass = Package(
   name: "libass",
@@ -288,10 +289,23 @@ let libass = Package(
     "-Dcompare=disabled", "-Dprofile=disabled", "-Dfuzz=disabled",
     "-Dcheckasm=disabled", "-Dlibunibreak=enabled"],
 )
+let webp = Package(
+  name: "libwebp",
+  sourceUrl: "https://storage.googleapis.com/downloads.webmproject.org/releases/webp/libwebp-1.6.0.tar.gz",
+  sha256: "e4ab7009bf0629fd11982d4c2aa83964cf244cffba7347ecd39019a9e38c4564",
+  buildSystem: "cmake",
+  # The libraries alone: libwebpmux is what encodes an animation.
+  buildArguments: @["-DWEBP_BUILD_ANIM_UTILS=OFF", "-DWEBP_BUILD_CWEBP=OFF",
+    "-DWEBP_BUILD_DWEBP=OFF", "-DWEBP_BUILD_GIF2WEBP=OFF",
+    "-DWEBP_BUILD_IMG2WEBP=OFF", "-DWEBP_BUILD_VWEBP=OFF",
+    "-DWEBP_BUILD_WEBPINFO=OFF", "-DWEBP_BUILD_WEBPMUX=OFF",
+    "-DWEBP_BUILD_EXTRAS=OFF", "-DWEBP_BUILD_LIBWEBPMUX=ON"],
+  ffFlag: "--enable-libwebp",
+)
 let ffmpeg = Package(
   name: "ffmpeg",
-  sourceUrl: "https://ffmpeg.org/releases/ffmpeg-9.0.2.tar.xz",
-  sha256: "8c3850283eb25fa026482078a04051e0be17347b09ef81a0849bec15a96e002e",
+  sourceUrl: "https://ffmpeg.org/releases/ffmpeg-9.1.tar.xz",
+  sha256: "1a4d394ae63d190a526cd052eb4415c156b5c5e2df37efab41a7de0b8fde2433",
 )
 
 proc selectPackages(kind: CrossKind = native): seq[Package] =
@@ -319,6 +333,8 @@ proc selectPackages(kind: CrossKind = native): seq[Package] =
     result.add svtav1
   if not disableHevc and not isWasm:
     result.add x265
+  if enableWebp and not isWasm:
+    result.add webp
   return result
 
 func location(package: Package): string =
@@ -328,13 +344,13 @@ func dirName(package: Package): string =
   if package.name == "libvpx":
     return "libvpx-1.17.0"
   if package.name == "libvpl":
-    return "libvpl-2.16.0"
+    return "libvpl-2.17.0"
   if package.name == "nv-codec-headers":
-    return "nv-codec-headers-n13.0.19.0"
+    return "nv-codec-headers-n13.0.19.1"
   if package.name == "amf-headers":
-    return "AMF-1.5.2"
+    return "AMF-1.5.3"
   if package.name == "whisper":
-    return "whisper.cpp-1.9.5"
+    return "whisper.cpp-1.9.6"
   if package.name == "bwlame":
     return "bwlame-4.1.0"
 
@@ -381,15 +397,44 @@ proc download(package: Package) =
     echo &"Expected: {package.sha256}\nGot: {hash}"
     quit(1)
 
+proc dropBuilds(name: string) =
+  ## Remove every target's build of `name`, so nothing is built or skipped
+  ## because of objects from an older source tree.
+  for root in [nativeBuildPath, winBuildPath, winArmBuildPath, armv7BuildPath,
+      wasmBuildPath, wa64BuildPath]:
+    rmDir(root / "pkg" / name)
+    if name == "x265":
+      rmDir(root / "pkg" / "x265_8bit")
+      rmDir(root / "pkg" / "x265_10bit")
+      rmFile(root / "lib" / "pkgconfig" / "x265.pc")
+
 proc extract(package: Package) =
-  if not dirExists(package.name):
-    let tarArgs = (if package.location.endsWith("bz2"): "xjf" else: "xf")
-    exec &"tar {tarArgs} {package.location} && mv {package.dirName} {package.name}"
-    let patchFile = &"../patches/{package.name}.patch"
-    if fileExists(patchFile):
-      let cmd = &"patch -d {package.name} -i {absolutePath(patchFile)} -p1 --force"
-      echo "Applying patch: ", cmd
-      exec cmd
+  ## Extract and patch `package` unless its tree came from this tarball and
+  ## patch, as recorded in the tree's stamp file.
+  let patchFile = &"../patches/{package.name}.patch"
+  # The first line marks how the tree was extracted. Trees from `tar -m`, whose
+  # equal mtimes make autotools regenerate configure, lack it.
+  var stamp = &"extract 2\nsha256 {package.sha256}\n"
+  if fileExists(patchFile):
+    stamp &= &"patch {getFileHash(absolutePath(patchFile))}\n"
+  let stampFile = package.name / ".ae-extracted"
+  if dirExists(package.name) and
+      (not fileExists(stampFile) or readFile(stampFile) != stamp):
+    echo &"{package.name}: tarball or patch changed, extracting again"
+    rmDir(package.name)
+  if dirExists(package.name):
+    return
+
+  dropBuilds(package.name)
+  # Keep the tarball's mtimes: autotools packages ship generated files newer
+  # than their inputs. dropBuilds already removed any older version's objects.
+  let tarArgs = (if package.location.endsWith("bz2"): "xjf" else: "xf")
+  exec &"tar {tarArgs} {package.location} && mv {package.dirName} {package.name}"
+  if fileExists(patchFile):
+    let cmd = &"patch -d {package.name} -i {absolutePath(patchFile)} -p1 --force"
+    echo "Applying patch: ", cmd
+    exec cmd
+  writeFile(stampFile, stamp)
 
 proc makeInstall =
   when defined(macosx):
@@ -470,7 +515,7 @@ proc cmakeBuild(package: Package, buildPath: string, kind: CrossKind) =
     for libFile in ["ggml.a", "ggml-base.a", "ggml-cpu.a"]:
       let srcFile = libDir / libFile
       let dstFile = libDir / ("lib" & libFile)
-      if fileExists(srcFile) and not fileExists(dstFile):
+      if fileExists(srcFile):
         echo &"Renaming {srcFile} to {dstFile}"
         exec &"mv \"{srcFile}\" \"{dstFile}\""
 
@@ -505,7 +550,7 @@ includedir=${{prefix}}/include
 
 Name: whisper
 Description: whisper.cpp
-Version: 1.9.5
+Version: 1.9.6
 Libs: {libs}
 Libs.private: {libsPrivate}
 Cflags: -I${{includedir}}
@@ -563,13 +608,12 @@ proc cmakeBuildWasm(package: Package, buildPath: string, kind: CrossKind = wasm3
     for libFile in ["ggml.a", "ggml-base.a", "ggml-cpu.a"]:
       let srcFile = libDir / libFile
       let dstFile = libDir / ("lib" & libFile)
-      if fileExists(srcFile) and not fileExists(dstFile):
+      if fileExists(srcFile):
         exec &"mv \"{srcFile}\" \"{dstFile}\""
     let ggmlBaseDst = libDir / "libggml-base.a"
-    if not fileExists(ggmlBaseDst):
-      let ggmlBaseSrc = cmakeBuildDir / "ggml/src/ggml-base.a"
-      if fileExists(ggmlBaseSrc):
-        exec &"cp \"{ggmlBaseSrc}\" \"{ggmlBaseDst}\""
+    let ggmlBaseSrc = cmakeBuildDir / "ggml/src/ggml-base.a"
+    if fileExists(ggmlBaseSrc):
+      exec &"cp \"{ggmlBaseSrc}\" \"{ggmlBaseDst}\""
     writeFile(libDir / "pkgconfig" / "whisper.pc", &"""prefix={buildPath}
 exec_prefix=${{prefix}}
 libdir=${{exec_prefix}}/lib
@@ -577,7 +621,7 @@ includedir=${{prefix}}/include
 
 Name: whisper
 Description: whisper.cpp
-Version: 1.9.5
+Version: 1.9.6
 Libs: -L${{libdir}} -lwhisper -lparakeet -lggml-base -lggml -lggml-cpu
 Libs.private: -lpthread -lm -lstdc++
 Cflags: -I${{includedir}}
@@ -645,11 +689,11 @@ proc x265Build(buildPath: string, kind: CrossKind) =
   if fileExists(buildPath / "lib" / "pkgconfig" / "x265.pc"):
     return
 
-  if defined(macosx) and hostCPU == "amd64" and kind == native:
-    # Skip the project configs: they add auto-editor's own link flags, which
-    # cannot resolve from inside ffmpeg_sources.
-    exec "nim r -d:release --hints:off --skipParentCfg:on --skipProjCfg:on " &
-      "../../scripts/strip_avx512_asm.nim source/common/x86"
+  # On every target, so every build from a shared source tree agrees with
+  # patches/x265.patch. Skip the project configs: they add auto-editor's own
+  # link flags, which cannot resolve from inside ffmpeg_sources.
+  exec "nim r -d:release --hints:off --skipParentCfg:on --skipProjCfg:on " &
+    "../../scripts/strip_avx512_asm.nim source/common/x86 --all"
 
   let isWasm = kind == wasm32 or kind == wasm64
   let cmakePrefix = if isWasm: "emcmake cmake" else: "cmake"
@@ -727,7 +771,7 @@ proc x265Build(buildPath: string, kind: CrossKind) =
 
   # Manually combine libraries for multi-bit-depth support
   echo "Combining x265 libraries for multi-bit-depth support..."
-  if defined(macosx) and not isWasm:
+  if defined(macosx) and kind == native:
     exec &"libtool -static -o {dir8bit}/libx265_combined.a {dir8bit}/libx265.a {dir10bit}/libx265_main10.a"
   else:
     let arCommand = (
@@ -1006,17 +1050,17 @@ func basicPcms(): seq[string] =
 proc setupCommonFlags(packages: seq[Package], kind: CrossKind = native): string =
   let enableParsers = "aac,aac_latm,ac3,amr,av1,dca,dnxhd,dvbsub,dvdsub,ffv1,flac,gif,h263,h264,hdr,hevc,mjpeg,mlp,mpeg4video,mpegaudio,mpegvideo,opus,png,pnm,prores,prores_raw,vorbis,vp3,vp8,vp9,webp".split(",")
 
-  var enableEncoders = "aac,aac_fixed,ac3,ac3_fixed,alac,ass,cfhd,dvbsub,dvdsub,dvvideo,ffv1,flac,gif,h263,h263p,hdr,libmp3lame,libopus,libx264,libx264rgb,mjpeg,movtext,mp2,mp2fixed,mpeg1video,mpeg2video,mpeg4,png,prores,prores_aw,prores_ks,srt,ssa,text,vorbis,webvtt".split(",")
+  var enableEncoders = "aac,aac_fixed,ac3,ac3_fixed,alac,ass,cfhd,dvbsub,dvdsub,dvvideo,ffv1,flac,gif,hdr,libmp3lame,libopus,libx264,libx264rgb,mjpeg,movtext,mp2,mp2fixed,mpeg1video,mpeg2video,mpeg4,png,prores,prores_aw,prores_ks,srt,ssa,text,vorbis,webvtt".split(",")
   enableEncoders &= basicPcms()
   enableEncoders &= "pcm_bluray,pcm_s32le_planar,pcm_s24le_planar,pcm_s16be_planar,pcm_s16le_planar,pcm_s8_planar".split(",")
 
-  var enableMuxers = "ac3,latm,adts,lrc,aiff,m4v,asf,matroska,matroska_audio,ass,ast,mov,au,mp2,avi,mp3,avif,mp4,mpeg1system,caf,mpeg1video,mpeg2dvd,dv,mpeg2video,psp,sox,flac,spdif,flv,obu,srt,gif,oga,w64,h263,ogg,wav,h264,ogv,webm,hevc,oma,iamf,opus,ipod,webvtt,ismv".split(",")
+  var enableMuxers = "ac3,latm,adts,lrc,aiff,m4v,asf,matroska,matroska_audio,ass,ast,mov,au,mp2,avi,mp3,avif,mp4,mpeg1system,caf,mpeg1video,mpeg2dvd,dv,mpeg2video,psp,sox,flac,spdif,flv,obu,srt,gif,oga,w64,ogg,wav,h264,ogv,webm,hevc,oma,iamf,opus,ipod,webvtt,ismv".split(",")
   enableMuxers &= basicPcms()
 
-  let enableDemuxers = enableMuxers & @["aac", "loas", "image2", "png_pipe", "mpegts",
-    "image_webp_pipe", "webp_anim"]
+  let enableDemuxers = enableMuxers & @["aac", "loas", "image2", "image_png_pipe", "mpegts",
+    "image_webp_pipe", "webp_anim", "h263"]
 
-  var filters = "aformat,abuffer,abuffersink,alphamerge,aresample,asetrate,atempo,anull,anullsrc,chromakey,colorkey,drawbox,deesser,erosion,format,gblur,geq,hflip,lenscorrection,loudnorm,lut,lutrgb,lutyuv,maskedmerge,negate,overlay,pad,pixelize,rgbashift,rotate,scale,vflip,volume".split(",")
+  var filters = "aformat,abuffer,abuffersink,alphamerge,aresample,asetrate,atempo,anull,anullsrc,chromakey,colorkey,drawbox,bwdif,deesser,erosion,format,gblur,geq,hflip,lenscorrection,loudnorm,lut,lutrgb,lutyuv,maskedmerge,negate,overlay,pad,pixelize,rgbashift,rotate,scale,vflip,volume".split(",")
 
   let isCrossWasm = kind == wasm32 or kind == wasm64
   for package in packages:
@@ -1028,6 +1072,9 @@ proc setupCommonFlags(packages: seq[Package], kind: CrossKind = native): string 
       enableEncoders.add "libsvtav1"
     if package.name == "amf-headers" and not isCrossWasm:
       enableEncoders &= ["h264_amf", "hevc_amf", "av1_amf"]
+    if package.name == "libwebp":
+      enableEncoders &= ["libwebp", "libwebp_anim"]
+      enableMuxers.add "webp"
 
   let isMacNative = defined(macosx) and kind == native
   let isWindows = kind in [winX64, winArm] or (defined(windows) and kind == native)
@@ -1114,7 +1161,9 @@ proc setupDeps =
     exec "pip install " & toInstall.join(" ")
 
 task downloaddeps, "Download and Extract Cxx Dependencies":
-  let allPackages = @[ffmpeg, nvheaders, amfheaders, alsa, libvpl, whisper, bwlame, opus, dav1d, x264, zlib, vpx, svtav1, x265, freetype, fribidi, harfbuzz, libunibreak, libass]
+  var allPackages = @[ffmpeg, nvheaders, amfheaders, alsa, libvpl, whisper, bwlame, opus, dav1d, x264, zlib, vpx, svtav1, x265, freetype, fribidi, harfbuzz, libunibreak, libass]
+  if enableWebp:
+    allPackages.add webp
   mkDir "ffmpeg_sources"
   withDir "ffmpeg_sources":
     for package in allPackages:

@@ -1,9 +1,8 @@
-from ../log import AutoEditorError, error
 from std/math import floor, ceil
-
 import ../[av, ffmpeg]
+import ../lib/tinyre
 import ../util/rational
-import ../vendor/tinyre/tinyre
+from ../log import AutoEditorError, error
 
 proc subtitle*(container: InputContainer, tb: AVRational, pattern: Re,
     stream: int16): (int32, seq[bool]) {.raises: [AutoEditorError].} =
@@ -27,6 +26,9 @@ proc subtitle*(container: InputContainer, tb: AVRational, pattern: Re,
   # failure: sidecar subtitle demuxers (e.g. srt) can't seek, but those
   # containers are freshly opened and already at the start.
   discard av_seek_frame(formatCtx, -1, 0, AVSEEK_FLAG_BACKWARD)
+  # Cues are a sliver of the file: let the demuxer skip the video and audio.
+  let levels = container.setActiveStream(s)
+  defer: container.restoreDiscards(levels)
 
   var length = 0
   var spans: seq[(int, int)] = @[]
@@ -36,33 +38,32 @@ proc subtitle*(container: InputContainer, tb: AVRational, pattern: Re,
 
     if packet.stream_index == s:
       # Duration 0 means unknown; an empty span can't mark a frame anyway.
-      if packet.pts == AV_NOPTS_VALUE or packet.duration <= 0:
-        continue
+      if not (packet.pts == AV_NOPTS_VALUE or packet.duration <= 0):
+        let
+          startFloat = float((packet.pts - container.startPts(addr subtitleStream)) *
+            subtitleStream.time_base)
+          durFloat = float(packet.duration * subtitleStream.time_base)
+          # A subtitle is active for any frame it overlaps, so snap outward:
+          # floor the start, ceil the end. round() could clip a frame the
+          # subtitle actually touches. Edit lists and hand-written srt/ass can
+          # start a cue before 0.
+          start = max(0, floor(startFloat * tb).int)
+          `end` = ceil((startFloat + durFloat) * tb).int
 
-      let
-        startFloat = float(packet.pts * subtitleStream.time_base)
-        durFloat = float(packet.duration * subtitleStream.time_base)
-        # A subtitle is active for any frame it overlaps, so snap outward:
-        # floor the start, ceil the end. round() could clip a frame the
-        # subtitle actually touches. Edit lists and hand-written srt/ass can
-        # start a cue before 0.
-        start = max(0, floor(startFloat * tb).int)
-        `end` = ceil((startFloat + durFloat) * tb).int
+        var gotSubtitle: cint = 0
+        let ret = avcodec_decode_subtitle2(codecCtx, addr subtitle,
+          addr gotSubtitle, packet)
 
-      var gotSubtitle: cint = 0
-      let ret = avcodec_decode_subtitle2(codecCtx, addr subtitle,
-        addr gotSubtitle, packet)
+        if ret >= 0 and gotSubtitle != 0:
+          defer: avsubtitle_free(addr subtitle)
 
-      if ret >= 0 and gotSubtitle != 0:
-        defer: avsubtitle_free(addr subtitle)
-
-        length = max(length, `end`)
-        for i in 0..<subtitle.num_rects:
-          let rect = subtitle.rects[i]
-          if rect.`type` == SUBTITLE_ASS and rect.ass != nil:
-            var assText: string = $rect.ass
-            if match(assText.dialogue, pattern).len > 0:
-              spans.add((start, `end`))
+          length = max(length, `end`)
+          for i in 0..<subtitle.num_rects:
+            let rect = subtitle.rects[i]
+            if rect.`type` == SUBTITLE_ASS and rect.ass != nil:
+              var assText: string = $rect.ass
+              if match(assText.dialogue, pattern).len > 0:
+                spans.add((start, `end`))
 
   var val = newSeq[bool](length)
   for span in spans:

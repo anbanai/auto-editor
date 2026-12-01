@@ -214,6 +214,27 @@ auto-editor video.mp4 -w:1 deesser:0.5
 auto-editor video.mp4 -w:1 deesser:0.8:0.7:0.4
 ```
 
+### highpass, lowpass
+
+Cut the frequencies below (`highpass`) or above (`lowpass`) a corner, in Hz, from 10 to 20000. `highpass` defaults to 80 Hz, which takes out rumble, wind and handling noise under speech; `lowpass` defaults to 10000 Hz, which tames hiss. Both are 12 dB per octave Butterworth filters; chain two of the same for 24 dB per octave.
+
+```sh
+# Clean up a voice recording's low end
+auto-editor video.mp4 -w:1 highpass
+
+# A telephone-like band
+auto-editor video.mp4 -w:1 highpass:300,lowpass:3400
+```
+
+### dehum
+
+Remove mains hum, `dehum[:hz[:harmonics]]`: a narrow notch at `hz` (default 60, the mains frequency in the Americas; use 50 in most of the rest of the world) and at each multiple of it up to `harmonics` (default 4, from 1 to 16).
+
+```sh
+auto-editor video.mp4 -w:1 dehum:50
+auto-editor video.mp4 -w:1 highpass,dehum:60:8
+```
+
 ### invert
 
 Invert all pixels in the video section.
@@ -304,18 +325,34 @@ auto-editor video.mp4 -w:1 drawbox:0:0:1920:200:#000000
 its own overlay layer instead of onto the picture (see [add](#add) below).
 
 **How it works:** Uses FFmpeg's `drawbox` filter with `t=fill`, so the
-rectangle is filled rather than outlined. Only RGB colors are supported.
+rectangle is filled rather than outlined. Besides `#RRGGBB` and color names,
+`yuv#YYUUVV` writes raw Y'CbCr values.
+
+### confine
+
+Restrict the adjustment effects that follow it in the chain to a region,
+`confine:x:y:w:h[:radius][:feather][:invert]` or `confine:poly=x1/y1/x2/y2/...`.
+The region takes the same geometry as `mask`. It affects `blur`, `brightness`,
+`brighthue`, `contrast`, `saturation`, `invert`, `erosion`, `aberration`, and
+`pixelate`; geometry effects like `zoom` and `rotate` are unaffected. A bare
+`confine` resets to the full frame.
+
+```sh
+# Blur only a 200x80 box, e.g. to censor a license plate
+auto-editor video.mp4 -w:1 confine:400:300:200:80,blur:30
+```
 
 ### pos
 
-Place this clip as an overlay when it is composited over a lower video track,
+Place this clip as an overlay, composited over the video tracks below it,
 `pos:x:y[:scale]`:
 
 - **x**, **y** — the overlay's top-left corner, in canvas pixels.
 - **scale** — optional size multiplier of the source's native size (default
   `1.0`).
 
-`pos` has no effect on the base (bottom) track. It is mainly used inside a v3
+A clip with nothing under it is placed over the background color. Without a
+`pos`, the bottom clip fills the canvas instead. It is mainly used inside a v3
 timeline's effects array (see [The v3 format](./v3)) or attached automatically by
 the `add` action below.
 
@@ -328,8 +365,9 @@ Overlay a media file on top of the matched sections, `add:path` or
   images are held for the whole section. In place of a file, a **generator action** (with its
   usual arguments) may be given: the layer starts as a transparent canvas that
   the action paints, so the picture below shows through everywhere it did not
-  draw. The video generators are [confetti](/ref/actions#confetti) and
-  [drawbox](/ref/actions#drawbox); [tone](/ref/actions#tone) is an audio
+  draw. The video generators are [confetti](/ref/actions#confetti),
+  [drawbox](/ref/actions#drawbox), [text](/ref/actions#text), and
+  [burn](/ref/actions#burn); [tone](/ref/actions#tone) is an audio
   generator, and adds an audio layer instead of a picture (all are marked `G`
   in the [quick reference](/ref/actions#quick-reference)).
 - **x**, **y**, **scale** — optional placement, applied via a `pos` action
@@ -417,8 +455,8 @@ created when there is an active section for the overlay to sit on: e.g.
 edit leaves no active sections (so the `-w:1` overlay matches nothing) the
 output stays audio-only.
 
-The default output name copies the input's extension, which could not hold that
-video (`song.mp3` → `song_ALTERED.mp3`), so it switches to `.mp4` instead. An
+The default output name would copy the input's extension, which can't hold
+that video, so it switches to `.mp4` instead: `song.mp3` gives `song_ALTERED.mp4`. An
 explicit `-o out.mp3` is still honored, with a warning that the video is dropped.
 
 ## Multiple Actions (Chaining)
@@ -508,7 +546,7 @@ auto-editor video.mp4 -w:1 zoom:1..1.5:ease=inout
 
 `:ease=curve[:duration]`
 - **curve** — `linear`, `in`, `out`, or `inout`
-- **duration** — optional; e.g. `2sec` or a bare frame count. Once it elapses,
+- **duration** — optional; e.g. `2sec`, `30f`, or a bare frame count. Once it elapses,
   the value holds at its end. Omitted, the animation spans the whole section.
 
 ```sh

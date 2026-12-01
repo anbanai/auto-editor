@@ -1,5 +1,4 @@
 import std/[math, os, strformat, tables]
-
 import ../[av, ffmpeg, log, resampler]
 
 type
@@ -8,8 +7,8 @@ type
     ## empty seq is no path at all.
     taps: seq[seq[seq[float32]]]
 
-  Spectra = object
-    n: int     # FFT size
+  Spectra = ref object # shared with the cache, which every clip reads
+    n: int # FFT size
     blockLen: int # input samples per FFT, so a block plus the IR tail fits in n
     h: seq[seq[seq[AVComplexFloat]]]
 
@@ -118,7 +117,7 @@ proc loadIR(path: string, sr: cint, channels: int): IRMatrix =
   if channels == 2: stereo else: fold(stereo, channels)
 
 proc newTx(inv: bool, n: int, scale: float32): (ptr AVTXContext, av_tx_fn) =
-  var s = scale
+  let s = scale
   if av_tx_init(addr result[0], addr result[1], AV_TX_FLOAT_RDFT, cint(inv),
       n.cint, addr s, AV_TX_UNALIGNED) < 0:
     error "Could not set up the FFT"
@@ -134,8 +133,7 @@ proc spectraFor(path: string, sr: cint, channels: int): Spectra =
     for t in row: taps = max(taps, t.len)
   var n = 256
   while n < 2 * taps: n *= 2
-  result.n = n
-  result.blockLen = n - taps + 1
+  result = Spectra(n: n, blockLen: n - taps + 1)
 
   var (fwd, fwdFn) = newTx(false, n, 1.0'f32)
   defer: av_tx_uninit(addr fwd)
@@ -191,7 +189,7 @@ proc applyConvolve*(data: var seq[int16], path: string, channels: int, sr: cint)
       for b in 0 ..< bins: acc[b] = AVComplexFloat()
       var any = false
       for i in 0 ..< channels:
-        let h = sp.h[o][i]
+        let h {.cursor.} = sp.h[o][i]
         if h.len == 0: continue
         any = true
         for b in 0 ..< bins:

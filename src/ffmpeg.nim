@@ -144,6 +144,12 @@ type
   AVInputFormat* {.importc, header: "<libavformat/avformat.h>".} = object
     name*: cstring
 
+  AVChapter* {.importc, header: "<libavformat/avformat.h>".} = object
+    id*: int64
+    time_base*: AVRational
+    start*, `end`*: int64
+    metadata*: ptr AVDictionary
+
   AVFormatContext* {.importc, header: "<libavformat/avformat.h>".} = object
     av_class*: pointer
     iformat*: ptr AVInputFormat
@@ -165,6 +171,8 @@ type
     max_analyze_duration: int64
     metadata*: ptr AVDictionary
     max_interleave_delta*: int64
+    nb_chapters*: cuint
+    chapters*: ptr UncheckedArray[ptr AVChapter]
 
   AVPacket* {.importc, completeStruct, header: "<libavcodec/packet.h>".} = object
     buf*: pointer
@@ -231,6 +239,7 @@ type
     video_delay*: cint
     ch_layout*: AVChannelLayout
     sample_rate*: cint
+    seek_preroll*: cint
 
   AVCodecConfig* {.importc: "enum AVCodecConfig", header: "<libavcodec/codec.h>".} = enum
     AV_CODEC_CONFIG_PIX_FORMAT,
@@ -298,6 +307,8 @@ type
     subtitle_header*: ptr uint8
     subtitle_header_size*: cint
     pkt_timebase*: AVRational
+    skip_frame*: AVDiscard
+    seek_preroll*: cint
     # ... other fields omitted for brevity
 
 proc `==`*(a: AVSampleFormat, b: cint): bool = cint(ord(a)) == b
@@ -428,6 +439,19 @@ proc av_channel_layout_compare*(chl, chl1: ptr AVChannelLayout): cint {.importc,
 proc av_channel_layout_uninit(channel_layout: ptr AVChannelLayout) {.importc,
     header: "<libavutil/channel_layout.h>".}
 
+# A custom-order layout owns its channel map, so a layout is moved, never
+# copied: copy one with av_channel_layout_copy, which can fail.
+proc `=destroy`*(layout: AVChannelLayout) =
+  # uninit frees the map and zeroes what it's given, here the dead layout.
+  av_channel_layout_uninit(addr layout)
+
+proc `=wasMoved`*(layout: var AVChannelLayout) =
+  # All zero is AV_CHANNEL_ORDER_UNSPEC with no map, which uninit leaves be.
+  zeroMem(addr layout, sizeof(AVChannelLayout))
+
+proc `=copy`*(dest: var AVChannelLayout, src: AVChannelLayout) {.error.}
+proc `=dup`*(src: AVChannelLayout): AVChannelLayout {.error.}
+
 func `$`*(layout: ptr AVChannelLayout): string =
   const bufSize: csize_t = 256
   var buffer = newString(bufSize)
@@ -441,21 +465,9 @@ func `$`*(layout: ptr AVChannelLayout): string =
   else:
     result = "unknown"
 
-template `$`*(layout: AVChannelLayout): string = $(unsafeAddr layout)
+template `$`*(layout: AVChannelLayout): string = $(addr layout)
 func `$`*(layout: ref AVChannelLayout): string = $(addr layout[])
 
-proc `=copy`*(dest: var AVChannelLayout, src: AVChannelLayout) {.error:
-    "Direct copy of AVChannelLayout is forbidden. Use av_channel_layout_copy() instead.".}
-
-proc `=destroy`*(layout: var AVChannelLayout) =
-  av_channel_layout_uninit(addr layout)
-
-proc `=sink`*(dest: var AVChannelLayout, src: AVChannelLayout) =
-  # Take ownership of src's bits: Nim won't destroy a moved-from src, so a
-  # deep copy here would leak a custom-order layout's heap map (and its
-  # ENOMEM result would go unchecked). uninit frees dest's old map first.
-  av_channel_layout_uninit(addr dest)
-  copyMem(addr dest, unsafeAddr src, sizeof(AVChannelLayout))
 
 type
   # https://ffmpeg.org/doxygen/8.0/structAVFrame.html
@@ -652,7 +664,11 @@ proc av_samples_alloc*(audio_data: ptr ptr uint8, linesize: ptr cint, nb_channel
     header: "<libavutil/samplefmt.h>".}
 
 proc av_strdup*(s: cstring): cstring {.importc, header: "<libavutil/mem.h>".}
+proc av_free*(`ptr`: pointer) {.importc, header: "<libavutil/mem.h>".}
 proc av_freep*(`ptr`: pointer) {.importc, header: "<libavutil/mem.h>".}
+proc av_mallocz*(size: csize_t): pointer {.importc, header: "<libavutil/mem.h>".}
+proc av_realloc_array*(`ptr`: pointer, nmemb, size: csize_t): pointer {.importc,
+  header: "<libavutil/mem.h>".}
 
 type SwrContext* {.importc, header: "<libswresample/swresample.h>".} = object
 
@@ -693,6 +709,9 @@ proc avcodec_decode_subtitle2*(avctx: ptr AVCodecContext, sub: ptr AVSubtitle,
     got_sub_ptr: ptr cint, avpkt: ptr AVPacket): cint {.importc,
     header: "<libavcodec/avcodec.h>".}
 proc avsubtitle_free*(sub: ptr AVSubtitle) {.importc, header: "<libavcodec/avcodec.h>".}
+proc avcodec_encode_subtitle*(avctx: ptr AVCodecContext, buf: ptr uint8,
+    buf_size: cint, sub: ptr AVSubtitle): cint {.importc,
+    header: "<libavcodec/avcodec.h>".}
 proc av_get_sample_fmt_name*(sample_fmt: cint): cstring {.importc,
     header: "<libavutil/samplefmt.h>".}
 
@@ -771,7 +790,7 @@ proc avformat_write_header*(s: ptr AVFormatContext, options: pointer): cint {.im
 proc av_write_trailer*(s: ptr AVFormatContext): cint {.importc,
     header: "<libavformat/avformat.h>".}
 proc av_guess_format*(short_name, filename, mime_type: cstring): ptr AVOutputFormat {.importc,
-    header: "<libavformat/avformat.h>".}
+    header: "<libavformat/avformat.h>", noSideEffect.}
 proc avformat_free_context*(s: ptr AVFormatContext) {.importc,
     header: "<libavformat/avformat.h>".}
 proc avcodec_send_frame*(avctx: ptr AVCodecContext, frame: ptr AVFrame): cint {.importc,
@@ -870,18 +889,24 @@ proc av_buffersrc_write_frame*(ctx: ptr AVFilterContext,
     frame: ptr AVFrame): cint {.importc, header: "<libavfilter/buffersrc.h>".}
 proc av_buffersink_get_frame*(ctx: ptr AVFilterContext,
     frame: ptr AVFrame): cint {.importc, header: "<libavfilter/buffersink.h>".}
+proc av_buffersink_get_time_base*(ctx: ptr AVFilterContext): AVRational {.
+    importc, header: "<libavfilter/buffersink.h>".}
 proc av_buffersink_set_frame_size*(ctx: ptr AVFilterContext,
     frame_size: cuint) {.importc, header: "<libavfilter/buffersink.h>".}
 proc av_buffersink_get_frame_flags*(ctx: ptr AVFilterContext, frame: ptr AVFrame,
     flags: cint): cint {.importc, header: "<libavfilter/buffersink.h>".}
 
 const AVSEEK_FLAG_BACKWARD* = 1
+const AVSEEK_FLAG_BYTE* = 2
 const AV_PKT_FLAG_KEY* = 0x0001
 const AV_PKT_FLAG_DISCARD* = 0x0004
 const AVINDEX_KEYFRAME* = 0x0001
 
 proc av_seek_frame*(s: ptr AVFormatContext, stream_index: cint, timestamp: int64,
     flags: cint): cint {.importc, header: "<libavformat/avformat.h>".}
+proc avformat_seek_file*(s: ptr AVFormatContext, stream_index: cint,
+    min_ts, ts, max_ts: int64, flags: cint): cint {.importc,
+    header: "<libavformat/avformat.h>".}
 
 type AVIndexEntry* {.importc, header: "<libavformat/avformat.h>".} = object
   pos*: int64       # byte position in file
@@ -903,3 +928,31 @@ proc sws_free_context*(swsContext: ptr ptr SwsContext) {.importc,
     header: "<libswscale/swscale.h>".}
 proc sws_scale_frame*(c: ptr SwsContext, dst, src: ptr AVFrame): cint {.importc,
     header: "<libswscale/swscale.h>".}
+
+template planeAs*(frame: ptr AVFrame, plane: int, T: typedesc): ptr UncheckedArray[T] =
+  ## A frame's data plane as an array of `T`.
+  cast[ptr UncheckedArray[T]](frame.data[plane])
+
+func planeRow*(frame: ptr AVFrame, plane, y: int): ptr UncheckedArray[uint8] {.inline.} =
+  ## Row `y` of a picture's plane.
+  cast[ptr UncheckedArray[uint8]](cast[int](frame.data[plane]) +
+    y * frame.linesize[plane].int)
+
+proc av_cpu_force_count*(count: cint) {.importc, header: "<libavutil/cpu.h>".}
+
+type AVSHA* {.importc: "struct AVSHA", header: "<libavutil/sha.h>", incompleteStruct.} = object
+
+proc av_sha_alloc*(): ptr AVSHA {.importc, header: "<libavutil/sha.h>".}
+proc av_sha_init*(ctx: ptr AVSHA, bits: cint): cint {.importc, header: "<libavutil/sha.h>".}
+proc av_sha_update*(ctx: ptr AVSHA, data: pointer, len: csize_t) {.importc,
+    header: "<libavutil/sha.h>".}
+proc av_sha_final*(ctx: ptr AVSHA, digest: pointer) {.importc, header: "<libavutil/sha.h>".}
+
+type AVHMAC* {.importc, header: "<libavutil/hmac.h>", incompleteStruct.} = object
+
+const AV_HMAC_SHA256* = cint(3) # enum AVHMACType: MD5, SHA1, SHA224, SHA256, ...
+
+proc av_hmac_alloc*(kind: cint): ptr AVHMAC {.importc, header: "<libavutil/hmac.h>".}
+proc av_hmac_free*(ctx: ptr AVHMAC) {.importc, header: "<libavutil/hmac.h>".}
+proc av_hmac_calc*(ctx: ptr AVHMAC, data: pointer, len: cuint, key: pointer, keylen: cuint,
+    output: pointer, outlen: cuint): cint {.importc, header: "<libavutil/hmac.h>".}

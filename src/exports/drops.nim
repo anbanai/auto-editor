@@ -6,11 +6,11 @@ import ../[action, log, timeline]
 
 type
   LayerRule = enum
-    lrAll        # every layer is written
-    lrBase       # only the base layer
+    lrAll # every layer is written
+    lrBase # only the base layer
     lrSameSource # the base, plus layers that only use the base's files: the
                  # editor reads those streams from the files it already has
-    lrFirst      # the first layer, when it only uses the base's files
+    lrFirst # the first layer, when it only uses the base's files
 
   Support = object
     actions: set[ActionKind]
@@ -35,11 +35,12 @@ func support(kind: ExportKind): Support {.raises: [].} =
   of exPremiereOtio:
     Support(actions: {actSpeed, actOpacity, actPos, actRotate, actSpin,
       actInvert, actHflip, actVflip}, v: lrAll, a: lrAll)
+  of exEdl: Support(actions: {actSpeed}, v: lrBase, a: lrAll)
   else: Support(v: lrAll, a: lrAll)
 
 func isEditorExport*(kind: ExportKind): bool {.raises: [].} =
   kind in {exPremiere, exResolveFcp7, exFinalCutPro, exResolve, exShotcut,
-    exKdenlive, exPremiereOtio}
+    exKdenlive, exPremiereOtio, exEdl}
 
 func appliesTo(kind: ActionKind, video: bool): bool {.raises: [].} =
   # Every clip of a section shares its action group, so a video clip also
@@ -76,34 +77,56 @@ func carried(s: DropScan, layer: seq[Clip], i: int, rule: LayerRule,
 proc scan(s: var DropScan, tl: v3, layers: seq[seq[Clip]], video: bool,
     rule: LayerRule, supported: set[ActionKind], ramps: bool) {.raises: [].} =
   for i, layer in layers:
-    if layer.len == 0: continue
-    let isBase = (if video: i == 0 else: i == 0 and not s.videoBase)
-    # Generator layers (add:text, add:tone) have no file for an editor to
-    # reference. A video base without files is different: it's the canvas
-    # an audio-only timeline gets for its overlays, not content.
-    if not (video and i == 0) and layer.allIt(it.src == nil):
-      inc s.generated
-      continue
-    if not s.carried(layer, i, rule, isBase):
-      if video: inc s.droppedV else: inc s.droppedA
-      continue
-    for clip in layer:
-      if clip.src == nil: continue
-      for act in tl.effects[clip.effects]:
-        if act.kind notin supported and act.kind.appliesTo(video):
-          let name = ($act).split({':', ','})[0]
-          if name notin s.actions: s.actions.add name
-        elif act.kind == actSpeed and act.sKf.len > 0 and not ramps:
-          const name = "speed ramp (as its mean speed)"
-          if name notin s.actions: s.actions.add name
+    if layer.len != 0:
+      let isBase = (if video: i == 0 else: i == 0 and not s.videoBase)
+      # Generator layers (add:text, add:tone) have no file for an editor to
+      # reference. A video base without files is different: it's the canvas
+      # an audio-only timeline gets for its overlays, not content.
+      if not (video and i == 0) and layer.allIt(it.src == nil):
+        inc s.generated
+      elif not s.carried(layer, i, rule, isBase):
+        if video: inc s.droppedV else: inc s.droppedA
+      else:
+        for clip in layer:
+          if clip.src != nil:
+            for act in tl.effects[clip.effects]:
+              if act.kind notin supported and act.kind.appliesTo(video):
+                let name = ($act).split({':', ','})[0]
+                if name notin s.actions: s.actions.add name
+              elif act.kind == actSpeed and act.sKf.len > 0 and not ramps:
+                const name = "speed ramp (as its mean speed)"
+                if name notin s.actions: s.actions.add name
+
+func shortensSpans(base: seq[Clip], markers: seq[Marker]): bool {.raises: [].} =
+  ## Whether a marker span runs past the clip it's written on. FCPXML keeps
+  ## a marker on the base layer's clip it starts during, as fcp11 does, so
+  ## the span ends with that clip.
+  for m in markers:
+    if m.dur > 0:
+      for i, clip in base:
+        if clip.src != nil:
+          var hi = high(int64)
+          for j in i + 1 ..< base.len:
+            if base[j].src != nil:
+              hi = base[j].start
+              break
+          if m.start >= (if i == 0: 0'i64 else: clip.start) and m.start < hi:
+            if m.dur > clip.start + clip.dur - m.start: return true
+            break
+
+func fcpxmlShortensSpans(tl: v3): bool {.raises: [].} =
+  if tl.hasBaseVideo: tl.v[0].shortensSpans(tl.markers)
+  elif tl.a.len > 0: tl.a[0].shortensSpans(tl.markers)
+  else: false
 
 proc exportDrops*(tl: v3, kind: ExportKind): seq[string] {.raises: [].} =
   ## What exporting `tl` as `kind` leaves out: action names, then counts of
-  ## video, audio, generated and subtitle tracks. Empty when nothing is lost.
+  ## video, audio, generated, subtitle and caption tracks. Empty when nothing
+  ## is lost.
   if not kind.isEditorExport:
     return
   let sup = support(kind)
-  let videoBase = tl.v.len > 0 and tl.v[0].len > 0
+  let videoBase = tl.hasBaseVideo
 
   var s = DropScan(videoBase: videoBase)
   for clip in (if videoBase: tl.v[0] elif tl.a.len > 0: tl.a[0] else: @[]):
@@ -121,6 +144,27 @@ proc exportDrops*(tl: v3, kind: ExportKind): seq[string] {.raises: [].} =
   for layer in tl.s:
     if layer.len > 0: inc subs
   if subs > 0: result.add plural(subs, "subtitle track")
+  # FCPXML is the one editor format with a place for captions.
+  if kind notin {exFinalCutPro, exResolve}:
+    var captions = 0
+    for track in tl.c:
+      if track.cues.len > 0: inc captions
+    if captions > 0: result.add plural(captions, "caption track")
+  # Every editor export carries markers, but not every part of one: OTIO
+  # alone has a place for all of it.
+  if tl.markers.len > 0:
+    # Resolve reads no markers from FCPXML, though the file has them.
+    if kind == exResolve:
+      result.add plural(tl.markers.len, "marker")
+    if kind in {exFinalCutPro, exResolveFcp7} and
+        tl.markers.anyIt(it.color != mcBlue):
+      result.add "marker colors"
+    if kind in {exEdl, exShotcut, exKdenlive} and tl.markers.anyIt(it.note != ""):
+      result.add "marker notes"
+    if kind == exEdl and tl.markers.anyIt(it.dur > 0):
+      result.add "marker spans"
+    if kind == exFinalCutPro and tl.fcpxmlShortensSpans:
+      result.add "marker spans (to their clip's end)"
 
 proc warnDrops*(tl: v3, kind: ExportKind) {.raises: [].} =
   let drops = exportDrops(tl, kind)

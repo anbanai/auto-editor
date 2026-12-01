@@ -1,7 +1,7 @@
-import std/math
-
+import std/[math, os, tables, times]
 import ./[av, ffmpeg, log]
-import ./util/[lang, rational]
+import ./lib/lang
+import ./util/rational
 
 type
   VideoStream* = object
@@ -78,12 +78,7 @@ proc initMediaInfo*(formatContext: ptr AVFormatContext, path: string): MediaInfo
     let metadata = cast[ptr AVDictionary](stream.metadata)
     let entry = av_dict_get(metadata, "language", nil, 0)
 
-    var lang: Lang
-    if entry == nil:
-      lang = ['u', 'n', 'd', '\0']
-    else:
-      for i in 0 ..< min(entry.value.len, 4):
-        lang[i] = entry.value[i]
+    let lang = toLang(if entry == nil: "" else: $entry.value)
 
     var duration: float64
     if stream.duration == AV_NOPTS_VALUE:
@@ -152,7 +147,8 @@ proc initMediaInfo*(formatContext: ptr AVFormatContext, path: string): MediaInfo
   if result.duration <= 0 and result.v.len > 0 and result.a.len == 0:
     for i in 0 ..< formatContext.nb_streams.int:
       let stream = formatContext.streams[i]
-      if stream.codecpar.codec_type == AVMEDIA_TYPE_VIDEO:
+      if stream.codecpar.codec_type == AVMEDIA_TYPE_VIDEO and
+          (stream.disposition and AV_DISPOSITION_ATTACHED_PIC) == 0:
         discard av_seek_frame(formatContext, -1, 0, AVSEEK_FLAG_BACKWARD)
         result.duration = scanVideoLength(formatContext, stream).float64
         discard av_seek_frame(formatContext, -1, 0, AVSEEK_FLAG_BACKWARD)
@@ -164,22 +160,86 @@ proc initMediaInfo*(path: string): MediaInfo =
   result = initMediaInfo(formatCtx, path)
   avformat_close_input(addr formatCtx)
 
+type FileStamp* = tuple[size: int64, mtime: Time]
+
+proc fileStamp*(path: string): FileStamp =
+  ## `path`'s size and modification time; (-1, 0) when it can't be read.
+  try:
+    let info = getFileInfo(path)
+    (info.size, info.lastWriteTime)
+  except OSError:
+    (-1'i64, Time())
+
+type Probes* = ref object
+  ## Files a timeline is built from, opened and probed once and kept for the
+  ## next build. Whoever keeps it drops a path whose file has changed.
+  cns: Table[string, InputContainer]
+  infos: Table[string, MediaInfo]
+  stamps: Table[string, FileStamp] # each path's, from just before it was read
+  lengths*: MediaLengths
+
+proc newProbes*(): Probes = Probes()
+
+proc note(p: Probes, path: string) =
+  # Taken before reading, so a write landing mid-read shows as a change.
+  if path notin p.stamps: p.stamps[path] = fileStamp(path)
+
+proc container*(p: Probes, path: string): InputContainer =
+  ## `path` opened. Analyses rewind it before reading, so builds can share it.
+  p.cns.withValue(path, cn): return cn[]
+  p.note(path)
+  result = (try: av.open(path) except IOError as e: error e.msg)
+  p.cns[path] = result
+
+proc probe*(p: Probes, path: string): MediaInfo =
+  ## `path`'s media info, probed once while `p` keeps it. `p` may be nil.
+  if p == nil: return initMediaInfo(path)
+  p.infos.withValue(path, mi): return mi[]
+  p.note(path)
+  let cn = p.cns.getOrDefault(path)
+  result =
+    if cn.formatContext != nil: initMediaInfo(cn.formatContext, path)
+    else: initMediaInfo(path)
+  p.infos[path] = result
+
+proc stampOf*(p: Probes, path: string): FileStamp =
+  ## The stamp `path` had when `p` first read it, or its stamp now.
+  p.stamps.withValue(path, st): return st[]
+  fileStamp(path)
+
+iterator paths*(p: Probes): string =
+  ## Every path `p` holds something for.
+  # Copied first, so a caller can forget paths as it goes.
+  var held: seq[string]
+  for path in p.stamps.keys: held.add path
+  for path in held: yield path
+
+proc forget*(p: Probes, path: string) =
+  if path in p.cns:
+    p.cns[path].close()
+    p.cns.del path
+  p.infos.del path
+  p.stamps.del path
+  p.lengths.del path
+
+proc close*(p: Probes) =
+  for cn in p.cns.values: cn.close()
+  p.cns.clear()
+  p.infos.clear()
+  p.stamps.clear()
+  p.lengths.clear()
+
 func makeSaneTimebase*(tb: AVRational): AVRational {.raises: [].} =
   # A 0/0 rate (no declared fps) is NaN as a float; av_d2q(NaN) is degenerate.
   if not tb.isValid:
     return AVRational(num: 30, den: 1)
   let tbFloat = round(tb.float64, 2)
-
-  let ntsc60 = AVRational(num: 60000, den: 1001)
-  let ntsc = AVRational(num: 30000, den: 1001)
-  let filmNtsc = AVRational(num: 24000, den: 1001)
-
-  if tbFloat == round(ntsc60.float64, 2):
-    return ntsc60
-  if tbFloat == round(ntsc.float64, 2):
-    return ntsc
-  if tbFloat == round(filmNtsc.float64, 2):
-    return filmNtsc
+  # NTSC rates, n x 1000/1001, which the rounding would otherwise turn into a
+  # rate that drifts from the source's.
+  for n in [15, 24, 30, 48, 60, 120, 240]:
+    let ntsc = AVRational(num: cint(n * 1000), den: 1001)
+    if tbFloat == round(ntsc.float64, 2):
+      return ntsc
   return av_d2q(tbFloat, 1000000)
 
 func isStill*(duration: float64, rate: AVRational): bool {.raises: [].} =
@@ -197,11 +257,11 @@ func recommendedTimebase*(mi: MediaInfo): AVRational {.raises: [].} =
   if mi.v.len > 0: makeSaneTimebase(mi.v[0].avg_rate)
   else: AVRational(num: 30, den: 1)
 
-proc codecName*(id: AVCodecID): string = $avcodec_get_name(id)
+proc codecName*(id: AVCodecID): string {.inline.} = $avcodec_get_name(id)
 
 proc mediaFrames*(path: string, tb: AVRational): int =
   ## How many frames auto-editor gives `path` on a timeline at `tb`: the
   ## audio's last packet, else the video's duration.
-  var container = (try: av.open(path) except IOError as e: error e.msg)
+  let container = (try: av.open(path) except IOError as e: error e.msg)
   defer: container.close()
   int(round((mediaLength(container) * tb).float64))

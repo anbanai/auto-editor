@@ -1,10 +1,10 @@
 import std/[envvars, options, os, strformat, tables, times]
+import ./[action, cli, editexpr, ffmpeg]
+import ./lib/[term, transitions]
+import ./util/[color, rational, timecode]
 when not defined(emscripten):
   import std/strutils
-
-import ./[action, cli, editexpr, transitions]
 export editexpr, transitions
-import ./util/[color, rational, term]
 
 type
   AutoEditorError* = object of CatchableError
@@ -17,13 +17,11 @@ type
     modern, classic, ascii, machine, none
   ExportKind* = enum
     exAuto, exDefault, exClipSequence, exV1, exV2, exV3, exPremiere, exResolveFcp7,
-    exFinalCutPro, exResolve, exShotcut, exKdenlive, exPremiereOtio
+    exFinalCutPro, exResolve, exShotcut, exKdenlive, exPremiereOtio, exEdl
   ExportSpec* = object
     kind*: ExportKind
     name*: string
     version*: uint8
-
-  PackedInt* = distinct int64
 
 func `$`*(kind: ExportKind): string {.raises: [].} =
   case kind
@@ -40,21 +38,7 @@ func `$`*(kind: ExportKind): string {.raises: [].} =
   of exShotcut: "shotcut"
   of exKdenlive: "kdenlive"
   of exPremiereOtio: "premiere-otio"
-
-func pack*(flag: bool, number: int64): PackedInt {.raises: [].} =
-  let maskedNumber = number and 0x7FFFFFFFFFFFFFFF'i64
-  let flagBit = if flag: 0x8000000000000000'i64 else: 0'i64
-  PackedInt(flagBit or maskedNumber)
-
-func getFlag*(packed: PackedInt): bool {.raises: [].} =
-  int64(packed) < 0
-
-func getNumber*(packed: PackedInt): int64 {.raises: [].} =
-  let raw = int64(packed) and 0x7FFFFFFFFFFFFFFF'i64
-  if (raw and 0x4000000000000000'i64) != 0:
-    raw or 0x8000000000000000'i64
-  else:
-    raw
+  of exEdl: "edl"
 
 type
   NormKind* = enum
@@ -64,12 +48,12 @@ type
     of nkNull:
       discard
     of nkEbu:
-      i*: float32    # -70.0 to 5.0, default -24.0
-      lra*: float32  # 1.0 to 50.0, default 7.0
-      tp*: float32   # -9.0 to 0.0, default -2.0
+      i*: float32 # -70.0 to 5.0, default -24.0
+      lra*: float32 # 1.0 to 50.0, default 7.0
+      tp*: float32 # -9.0 to 0.0, default -2.0
       gain*: float32 # -99.0 to 99.0, default 0.0
     of nkPeak:
-      t*: float32    # -99.0 to 0.0, default -8.0
+      t*: float32 # -99.0 to 0.0, default -8.0
 
 func `==`*(a, b: Norm): bool {.raises: [].} =
   if a.kind != b.kind: return false
@@ -101,12 +85,12 @@ type AddSpec* = object
   path*: string
   generator*: string # `add:confetti...`: the action painting a source-less
                      # layer, instead of a file to overlay. `path` is empty.
-  hasPos*: bool # whether x:y:scale were given (else origin, native size)
   xKf*, yKf*, scaleKf*: seq[float32] # placement ramps (len 1 = static), fed to pos
-  followBase*: bool = true # mirror the base clip's offset (stay time-synced) vs.
-                             # restart from frame 0 each kept section (logo/gif use)
   effects*: string # actions chained after `add:` — applied to this overlay
                      # layer (not the base), as a comma-separated atf-8 string
+  hasPos*: bool # whether x:y:scale were given (else origin, native size)
+  followBase*: bool = true # mirror the base clip's offset (stay time-synced) vs.
+                             # restart from frame 0 each kept section (logo/gif use)
 
 type PlacedTransition* = object
   ## A transition an editor placed on a linear edit, in output frames; the
@@ -117,6 +101,7 @@ type PlacedTransition* = object
   align*: int
   video*: bool
   kind*: TransitionKind
+  easeIn*, easeOut*: float32 = defaultEase
 
 type VideoSettings* = object
   codec*: string = "auto"
@@ -135,12 +120,55 @@ type AudioSettings* = object
   bitrate*: int = -1
   normalize*: Norm = Norm(kind: nkNull)
 
+type VideoHook* = proc (frame: ptr AVFrame, data: pointer): ptr AVFrame {.nimcall, gcsafe.}
+
+type
+  MarkerColor* = enum
+    ## Names every editor's palette has a near match for. Blue, the first,
+    ## is what a marker with none, or one not in the list, gets.
+    mcBlue = "blue", mcRed = "red", mcOrange = "orange", mcYellow = "yellow",
+    mcGreen = "green", mcCyan = "cyan", mcPurple = "purple", mcPink = "pink",
+    mcWhite = "white"
+  Marker* = object
+    ## A named point (`dur` 0) or span on the timeline, in timeline frames.
+    start*, dur*: int64
+    name*, note*: string
+    color*: MarkerColor
+  SourceMarker* = object
+    ## A marker in the inputs' time, laid end to end, placed on the timeline
+    ## through the cuts. `stop` equal to `start` makes it a point.
+    start*, stop*: TimeSpec
+    name*, note*: string
+    color*: MarkerColor
+
+func hex*(c: MarkerColor): string {.raises: [].} =
+  ## The color as "#RRGGBB", for the formats that take any color.
+  case c
+  of mcBlue: "#2D7FF9"
+  of mcRed: "#E53935"
+  of mcOrange: "#FB8C00"
+  of mcYellow: "#FDD835"
+  of mcGreen: "#43A047"
+  of mcCyan: "#00ACC1"
+  of mcPurple: "#8E24AA"
+  of mcPink: "#EC407A"
+  of mcWhite: "#FFFFFF"
+
+func toMarkerColor*(s: string, color: var MarkerColor): bool {.raises: [].} =
+  ## Whether `s` names a marker color, setting `color` to it if so.
+  for c in MarkerColor:
+    if s == $c:
+      color = c
+      return true
+
 type mainArgs* = object
   inputs*: seq[string]
+  videoHook*: VideoHook
+  videoHookData*: pointer
 
   # Editing Options
-  margin*: (PackedInt, PackedInt) = (pack(true, 200), pack(true, 200)) # 0.2s
-  smooth*: (PackedInt, PackedInt) = (pack(true, 200), pack(true, 100)) # 0.2s,0.1s
+  margin*: (TimeSpec, TimeSpec) = (millis(200), millis(200))
+  smooth*: (TimeSpec, TimeSpec) = (millis(200), millis(100))
   edit*: EditExpr = edit(audioMethod())
   whenInactive*: Actions = aCut
   whenActive*: Actions = aNil
@@ -149,32 +177,36 @@ type mainArgs* = object
   `export`*: ExportSpec = ExportSpec(
     kind: exAuto, name: "Auto-Editor Media Group", version: 11)
   output*: string = ""
-  setAction*: seq[(Actions, PackedInt, PackedInt)]
-  setActionConcat*: bool # library-only: setAction frames run across the inputs end to end
-  adds*: seq[AddSpec]                             # `add:` overlays (see AddSpec)
-  layers*: seq[LayerSpec]                         # library-only overlays
-  transition*: PackedInt = pack(false, 0) # 0 disables; otherwise its duration
-  transitionKind*: TransitionKind
-  transitionMinCut*: PackedInt = pack(true, 1000) # 1 second
+  setAction*: seq[(Actions, TimeSpec, TimeSpec)]
+  markers*: seq[SourceMarker] # in the inputs' frames end to end, like setActionConcat
+  adds*: seq[AddSpec] # `add:` overlays (see AddSpec)
+  layers*: seq[LayerSpec] # library-only overlays
+  transition*: TimeSpec = frames(0) # 0 disables; otherwise its duration
+  transitionMinCut*: TimeSpec = millis(1000)
   placedTransitions*: seq[PlacedTransition] # library-only: chosen in an editor
 
   # URL download Options
   ytDlpLocation*: string = "yt-dlp"
   outputFormat*: string
   ytDlpExtras*: string
-  urlInput*: bool = false
 
   # Timeline Options
-  resolution*: (int32, int32) = (0, 0)
-  resolutionSet*: bool = false
-  sampleRate*: cint = -1
   frameRate*: AVRational = AVRational(num: 0, den: 0)
-  background*: Option[RGBColor] = none(RGBColor)
-  progress*: BarType = modern
 
   # Licensing
   licenseKey*: string # -k/--license-key; gates paid features (see license.nim)
+
+  # Fields narrower than a pointer, together so alignment adds no padding
+  resolution*: (int32, int32) = (0, 0)
+  sampleRate*: cint = -1
   flags: uint32
+  background*: Option[RGBColor] = none(RGBColor)
+  progress*: BarType = modern
+  transitionKind*: TransitionKind
+  setActionConcat*: bool # library-only: setAction frames run across the inputs end to end
+  setActionAppend*: seq[bool]
+  resolutionSet*: bool = false
+  urlInput*: bool = false
 
 genFlagInterface(mainArgs)
 

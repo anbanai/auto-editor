@@ -151,7 +151,7 @@ Transcribe speech, then cut on the words. First make subtitles, then edit with
 them:
 
 ```sh
-auto-editor whisper video.mp4 ggml-medium.en.bin --format srt -o video.srt
+auto-editor whisper video.mp4 ggml-medium.en.bin -o video.srt
 auto-editor video.mp4 --edit subtitle
 ```
 
@@ -165,8 +165,8 @@ Instead of rendering, export a project you can open in your editor:
 auto-editor video.mp4 --export premiere
 ```
 
-Auto-editor can also export to `resolve`, `final-cut-pro`, `shotcut`, and
-`kdenlive`. To get each kept section as its own file, use `clip-sequence`:
+Auto-editor can also export to `resolve`, `final-cut-pro`, `shotcut`,
+`kdenlive`, and `edl`. To get each kept section as its own file, use `clip-sequence`:
 
 ```sh
 auto-editor video.mp4 --export clip-sequence

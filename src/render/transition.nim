@@ -6,10 +6,9 @@
 ## The looks follow Premiere Pro's transitions of the same names at their
 ## default settings.
 
-import std/[cpuinfo, typedthreads]
+import std/[atomics, cpuinfo, locks, typedthreads]
 from std/math import PI, arcsin, arctan2, ceil, cos, exp, floor, pow, round, sin, sqrt, tan
-
-import ../transitions
+import ../lib/transitions
 
 type
   Img* = object
@@ -35,9 +34,35 @@ func clamp01(t: float32): float32 {.inline.} = clamp(t, 0'f32, 1'f32)
 func smooth(e0, e1, x: float32): float32 {.inline.} =
   let t = clamp01((x - e0) / (e1 - e0))
   t * t * (3 - 2 * t)
+
+func dissolveCurve*(p, easeIn, easeOut: float32): float32 =
+  ## How far a Cross Dissolve has mixed into the incoming picture at
+  ## progress `p`, as Premiere 26's: a cubic Bezier from (0, 0) to (1, 1)
+  ## with handles at (h * easeIn / 100, 0) and (1 - h * easeOut / 100, 1).
+  ## Measured on Premiere Pro 26.5.2 exports, the handles reach 0.915 of
+  ## the ease value; 0/0 is a straight line.
+  if p != p: return 0
+  if p <= 0: return 0
+  if p >= 1: return 1
+  const h = 0.915'f32
+  func handle(v: float32): float32 =
+    if v != v: 0'f32 else: clamp(v / 100, 0'f32, 1'f32) * h
+  let x1 = handle(easeIn)
+  let x2 = 1 - handle(easeOut)
+  # x(s) rises from 0 to 1 since both handles stay inside [0, 1].
+  func x(s: float32): float32 =
+    3 * (1 - s) * (1 - s) * s * x1 + 3 * (1 - s) * s * s * x2 + s * s * s
+  var lo = 0'f32
+  var hi = 1'f32
+  for _ in 0 ..< 30:
+    let mid = 0.5'f32 * (lo + hi)
+    if x(mid) < p: lo = mid else: hi = mid
+  let s = 0.5'f32 * (lo + hi)
+  3 * (1 - s) * s * s + s * s * s
+
 func easeInOut(t: float32): float32 {.inline.} =
   let t = clamp01(t)
-  if t < 0.5: 4 * t * t * t else: 1 - pow(-2 * t + 2, 3) / 2
+  if t < 0.5'f32: 4 * t * t * t else: 1 - pow(-2 * t + 2, 3) / 2
 func easeIn(t: float32): float32 {.inline.} = clamp01(t) * clamp01(t) * clamp01(t)
 func easeOut(t: float32): float32 {.inline.} = 1 - pow(1 - clamp01(t), 3)
 func easeInBack(t: float32): float32 =
@@ -81,11 +106,17 @@ func fbm(x, y: float32, seed: uint32): float32 =
     amp *= 0.5
   result /= 0.9375
 
-func newImg(w, h: int): Img = Img(w: w, h: h, px: newSeq[uint8](w * h * 3))
+func newImg(w, h: int): Img {.inline.} = Img(w: w, h: h, px: newSeq[uint8](w * h * 3))
+func newImgUninit(w, h: int): Img =
+  ## For a picture whose every pixel is about to be written.
+  Img(w: w, h: h, px: newSeqUninit[uint8](w * h * 3))
+
+template pixels(im: Img): ptr UncheckedArray[uint8] =
+  cast[ptr UncheckedArray[uint8]](im.px[0].addr)
 
 func get(im: Img, x, y: int): C {.inline.} =
-  let x = clamp(x, 0, im.w - 1)
-  let y = clamp(y, 0, im.h - 1)
+  let x = max(0, min(x, im.w - 1))
+  let y = max(0, min(y, im.h - 1))
   let i = (y * im.w + x) * 3
   (im.px[i].float32, im.px[i + 1].float32, im.px[i + 2].float32)
 
@@ -95,7 +126,7 @@ proc put(im: var Img, x, y: int, c: C) {.inline.} =
   im.px[i + 1] = uint8(clamp(c.g + 0.5'f32, 0, 255))
   im.px[i + 2] = uint8(clamp(c.b + 0.5'f32, 0, 255))
 
-func sample(im: Img, x, y: float32, wrap = false): C =
+func sample(im: Img, x, y: float32, wrap = false): C {.inline.} =
   ## Bilinear, at pixel coordinates (centers on .5); edges extend, or the
   ## picture repeats across with `wrap`.
   var fx = x - 0.5'f32
@@ -117,30 +148,82 @@ type
   RowsBody = proc (y0, y1: int) {.closure, gcsafe.}
   RowsJob = object
     body: ptr RowsBody
-    y0, y1: int
+    next: Atomic[int]
+    h, chunk: int
 
-proc rowsWorker(job: ptr RowsJob) {.thread.} =
-  job.body[](job.y0, job.y1)
+const maxHelpers = 15
+
+# Helpers start on first use and stay for the rest of the run, so a frame
+# costs no thread starts. On wasm each start takes a worker from a pool sized
+# to the core count, which FFmpeg's threads also draw from.
+var
+  poolLock, callLock: Lock
+  poolWake, poolDone: Cond
+  poolJob: ptr RowsJob
+  poolGen, poolBusy, poolSize: int
+  poolThreads: array[maxHelpers, Thread[void]]
+  inRows {.threadvar.}: bool
+
+initLock(poolLock)
+initLock(callLock)
+initCond(poolWake)
+initCond(poolDone)
+
+proc drain(job: ptr RowsJob) =
+  while true:
+    let y0 = job.next.fetchAdd(job.chunk, moRelaxed)
+    if y0 >= job.h: break
+    job.body[](y0, min(y0 + job.chunk, job.h))
+
+proc rowsHelper() {.thread.} =
+  inRows = true
+  var seen = 0
+  while true:
+    acquire(poolLock)
+    while poolGen == seen: wait(poolWake, poolLock)
+    seen = poolGen
+    let job = poolJob
+    release(poolLock)
+    drain(job)
+    acquire(poolLock)
+    dec poolBusy
+    if poolBusy == 0: signal(poolDone)
+    release(poolLock)
 
 proc eachRows(h: int, body: RowsBody) =
-  ## `body` over bands of the rows, on every core. Each band writes only its
-  ## own rows, and all of them finish before this returns.
-  let n = clamp(min(countProcessors(), h div 16), 1, 16)
-  if n == 1:
+  ## `body` over runs of the rows, on every core. Each run writes only its
+  ## own rows, and all of them finish before this returns. Threads take runs
+  ## as they free up, since a core can be slower than the rest and some rows
+  ## cost more than others. A call from inside `body`, or while another
+  ## thread's call runs, does its rows alone.
+  let n = clamp(min(countProcessors(), h div 16), 1, maxHelpers + 1)
+  if n == 1 or inRows or not tryAcquire(callLock):
     body(0, h)
     return
+  defer: release(callLock)
+  if poolSize == 0:
+    poolSize = clamp(countProcessors() - 1, 1, maxHelpers)
+    for i in 0 ..< poolSize:
+      createThread(poolThreads[i], rowsHelper)
   var b = body
-  var jobs = newSeq[RowsJob](n)
-  var threads = newSeq[Thread[ptr RowsJob]](n)
-  for i in 0 ..< n:
-    jobs[i] = RowsJob(body: addr b, y0: h * i div n, y1: h * (i + 1) div n)
-    createThread(threads[i], rowsWorker, addr jobs[i])
-  joinThreads(threads)
+  var job = RowsJob(body: addr b, h: h, chunk: max(1, h div (n * 8)))
+  acquire(poolLock)
+  poolJob = addr job
+  poolBusy = poolSize
+  inc poolGen
+  broadcast(poolWake)
+  release(poolLock)
+  inRows = true
+  drain(addr job)
+  inRows = false
+  acquire(poolLock)
+  while poolBusy > 0: wait(poolDone, poolLock)
+  release(poolLock)
 
 template eachPixel(res: var Img, w, h: int, body: untyped) =
   ## `body` sets `c` for the pixel at `x`, `y`, whose center is `u`, `v` as a
   ## fraction of the frame.
-  res = newImg(w, h)
+  res = newImgUninit(w, h)
   let dst = addr res
   eachRows(h, proc (y0, y1: int) {.closure, gcsafe.} =
     for y {.inject.} in y0 ..< y1:
@@ -152,52 +235,143 @@ template eachPixel(res: var Img, w, h: int, body: untyped) =
         dst[].put(x, y, c))
 
 proc mixImg(a, b: Img, t: float32): Img =
-  result.eachPixel(a.w, a.h):
-    c = mix(a.get(x, y), b.get(x, y), t)
+  # At the ends the mix rounds back to one picture exactly.
+  if t == 0 or a.px.len == 0: return a
+  if t == 1: return b
+  result = Img(w: a.w, h: a.h, px: newSeqUninit[uint8](a.px.len))
+  let pa = cast[ptr UncheckedArray[uint8]](a.px[0].addr)
+  let pb = cast[ptr UncheckedArray[uint8]](b.px[0].addr)
+  let pd = cast[ptr UncheckedArray[uint8]](result.px[0].addr)
+  let rowBytes = a.w * 3
+  # Byte by byte, as `mix` and `put` do per channel, in a flat loop the
+  # compiler can vectorize.
+  eachRows(a.h, proc (y0, y1: int) {.closure, gcsafe.} =
+    # Locals, since a byte store could alias the captures and force each to
+    # be reloaded.
+    let (pa, pb, pd, t, rowBytes) = (pa, pb, pd, t, rowBytes)
+    for i in y0 * rowBytes ..< y1 * rowBytes:
+      let x = pa[i].float32
+      pd[i] = uint8(clamp(x + (pb[i].float32 - x) * t + 0.5'f32, 0, 255)))
+
+proc blurAcross(src: ptr Img, rx, xLo, xHi: int): Img =
+  ## `src` box blurred `rx` pixels across, written only in columns
+  ## [`xLo`, `xHi`]. The sums are whole numbers, so starting one partway
+  ## along a row gives what a run from the left edge would.
+  let (w, h) = (src.w, src.h)
+  result = newImgUninit(w, h)
+  let dst = addr result
+  let n = 2 * rx + 1
+  eachRows(h, proc (y0, y1: int) {.closure, gcsafe.} =
+    for y in y0 ..< y1:
+      let row = y * w * 3
+      for ch in 0 .. 2:
+        var s = 0
+        for k in xLo - rx .. xLo + rx:
+          s += src.px[row + clamp(k, 0, w - 1) * 3 + ch].int
+        for x in xLo .. xHi:
+          dst.px[row + x * 3 + ch] = uint8((s + n div 2) div n)
+          s += src.px[row + min(x + rx + 1, w - 1) * 3 + ch].int -
+            src.px[row + max(x - rx, 0) * 3 + ch].int)
 
 proc boxBlur(im: Img, rx, ry: int): Img =
   ## A box blur `rx` pixels across and `ry` down, by running sums.
-  result = im
+  if rx <= 0 and ry <= 0:
+    return im
   let (w, h) = (im.w, im.h)
+  var across: Img
+  var src = addr im
   if rx > 0:
-    var tmp = newImg(w, h)
-    let (src, dst) = (addr result, addr tmp)
-    let n = 2 * rx + 1
-    eachRows(h, proc (y0, y1: int) {.closure, gcsafe.} =
-      for y in y0 ..< y1:
-        let row = y * w * 3
-        for ch in 0 .. 2:
-          var s = 0
-          for k in -rx .. rx: s += src.px[row + clamp(k, 0, w - 1) * 3 + ch].int
-          for x in 0 ..< w:
-            dst.px[row + x * 3 + ch] = uint8((s + n div 2) div n)
-            s += src.px[row + min(x + rx + 1, w - 1) * 3 + ch].int -
-              src.px[row + max(x - rx, 0) * 3 + ch].int)
-    result = tmp
-  if ry > 0:
-    var tmp = newImg(w, h)
-    let (src, dst) = (addr result, addr tmp)
-    let n = 2 * ry + 1
-    # Bands of columns, so each writes only its own.
-    eachRows(w, proc (x0, x1: int) {.closure, gcsafe.} =
-      for x in x0 ..< x1:
-        for ch in 0 .. 2:
-          let col = x * 3 + ch
-          var s = 0
-          for k in -ry .. ry: s += src.px[clamp(k, 0, h - 1) * w * 3 + col].int
-          for y in 0 ..< h:
-            dst.px[y * w * 3 + col] = uint8((s + n div 2) div n)
-            s += src.px[min(y + ry + 1, h - 1) * w * 3 + col].int -
-              src.px[max(y - ry, 0) * w * 3 + col].int)
-    result = tmp
+    across = blurAcross(src, rx, 0, w - 1)
+    src = addr across
+  if ry <= 0:
+    return move across
+  result = newImgUninit(w, h)
+  let (sp, dp, stride) = (src[].pixels, result.pixels, w * 3)
+  let n = 2 * ry + 1
+  let half = n div 2
+  # Up to 255 taps, a multiply by ceil(2^24 / n) and a shift gives the
+  # rounded quotient exactly and stays within 32 bits, so the loop can
+  # vectorize where a divide can't.
+  let m = (if n <= 255: ((1'u32 shl 24) + n.uint32 - 1) div n.uint32 else: 0'u32)
+  # Bands of columns, so each writes only its own. Each band keeps a running
+  # sum per byte and goes down a row at a time, so reads and writes run
+  # along memory instead of striding down columns.
+  eachRows(w, proc (x0, x1: int) {.closure, gcsafe.} =
+    let (sp, dp, stride, h, ry, n, half, m) = (sp, dp, stride, h, ry, n, half, m)
+    let (lo, len) = (x0 * 3, (x1 - x0) * 3)
+    var sums = newSeq[int32](len)
+    for k in -ry .. ry:
+      let r = clamp(k, 0, h - 1) * stride + lo
+      for i in 0 ..< len: sums[i] += sp[r + i].int32
+    for y in 0 ..< h:
+      let o = y * stride + lo
+      if m != 0:
+        for i in 0 ..< len:
+          dp[o + i] = uint8((uint32(sums[i] + half.int32) * m) shr 24)
+      else:
+        for i in 0 ..< len: dp[o + i] = uint8((sums[i].int + half) div n)
+      let add = min(y + ry + 1, h - 1) * stride + lo
+      let sub = max(y - ry, 0) * stride + lo
+      for i in 0 ..< len: sums[i] += sp[add + i].int32 - sp[sub + i].int32)
 
 proc halve(im: Img): Img =
-  result.eachPixel(max(1, im.w div 2), max(1, im.h div 2)):
-    c = (im.get(2 * x, 2 * y) + im.get(2 * x + 1, 2 * y) +
-      im.get(2 * x, 2 * y + 1) + im.get(2 * x + 1, 2 * y + 1)) * 0.25'f32
+  ## Each pixel the average of a 2x2 block. The sum of four bytes times 0.25
+  ## is exact in float32, so rounding it as `put` does is `(sum + 2) shr 2`.
+  let (w, h) = (max(1, im.w div 2), max(1, im.h div 2))
+  if im.w < 2 or im.h < 2:
+    # The closure would copy the frame it captures; it ends before `im` does.
+    let im {.cursor.} = im
+    result.eachPixel(w, h):
+      c = (im.get(2 * x, 2 * y) + im.get(2 * x + 1, 2 * y) +
+        im.get(2 * x, 2 * y + 1) + im.get(2 * x + 1, 2 * y + 1)) * 0.25'f32
+    return
+  result = newImgUninit(w, h)
+  let (sp, dp, sw) = (im.pixels, result.pixels, im.w * 3)
+  eachRows(h, proc (y0, y1: int) {.closure, gcsafe.} =
+    let (sp, dp, sw, w) = (sp, dp, sw, w)
+    for y in y0 ..< y1:
+      let (r0, r1, o) = (2 * y * sw, (2 * y + 1) * sw, y * w * 3)
+      for x in 0 ..< w:
+        for ch in 0 .. 2:
+          let j = 6 * x + ch
+          dp[o + 3 * x + ch] = uint8((sp[r0 + j].int + sp[r0 + j + 3].int +
+            sp[r1 + j].int + sp[r1 + j + 3].int + 2) shr 2))
+
+func growTaps(n, x: int): tuple[a, b, wa, wb: int] =
+  ## The two source pixels behind `x` of a doubled line `n` long, and their
+  ## weights in quarters: an even `x` falls a quarter before a source pixel's
+  ## center, an odd one a quarter after, clamped at the ends as `get` is.
+  let j = x div 2
+  if x mod 2 == 0: (max(j - 1, 0), j, 1, 3)
+  else: (j, min(j + 1, n - 1), 3, 1)
 
 proc grow(im: Img, w, h: int): Img =
   ## `im` scaled up to `w` by `h`.
+  if w == 2 * im.w and h == 2 * im.h:
+    # Doubling samples at quarter positions, where bilinear weights are
+    # 1/4 and 3/4 and every step is exact in float32, so the same bytes come
+    # from whole numbers: sixteenths, rounded as `put` does.
+    result = newImgUninit(w, h)
+    let (sp, dp, sw) = (im.pixels, result.pixels, im.w * 3)
+    var cols = newSeq[tuple[a, b, wa, wb: int]](w)
+    for x in 0 ..< w: cols[x] = growTaps(im.w, x)
+    let ih = im.h
+    eachRows(h, proc (y0, y1: int) {.closure, gcsafe.} =
+      let (sp, dp, sw, w, ih) = (sp, dp, sw, w, ih)
+      let cp = cast[ptr UncheckedArray[tuple[a, b, wa, wb: int]]](cols[0].addr)
+      for y in y0 ..< y1:
+        let t = growTaps(ih, y)
+        let (ra, rb, o) = (t.a * sw, t.b * sw, y * w * 3)
+        for x in 0 ..< w:
+          let c = cp[x]
+          for ch in 0 .. 2:
+            let (ia, ib) = (3 * c.a + ch, 3 * c.b + ch)
+            let top = c.wa * sp[ra + ia].int + c.wb * sp[ra + ib].int
+            let bot = c.wa * sp[rb + ia].int + c.wb * sp[rb + ib].int
+            dp[o + 3 * x + ch] = uint8((t.wa * top + t.wb * bot + 8) shr 4))
+    return
+  # The closure would copy the frame it captures; it ends before `im` does.
+  let im {.cursor.} = im
   let kx = im.w.float32 / w.float32
   let ky = im.h.float32 / h.float32
   result.eachPixel(w, h):
@@ -219,8 +393,10 @@ proc motion(im: Img, bx, by: float32): Img =
 proc zoomBlur(im: Img, cx, cy, strength: float32): Img =
   ## Streaks toward (`cx`, `cy`) (fractions of the frame), each `strength`
   ## of the way there.
-  if strength < 0.002: return im
+  if strength < 0.002'f32: return im
   if im.w > 480: return im.halve.zoomBlur(cx, cy, strength).grow(im.w, im.h)
+  # The closure would copy the frame it captures; it ends before `im` does.
+  let im {.cursor.} = im
   let n = clamp(int(ceil(strength * 40)), 3, 16)
   let pcx = cx * im.w.float32
   let pcy = cy * im.h.float32
@@ -234,8 +410,10 @@ proc zoomBlur(im: Img, cx, cy, strength: float32): Img =
 
 proc spinBlur(im: Img, angle: float32): Img =
   ## Arcs around the center through `angle` radians.
-  if abs(angle) < 0.002: return im
+  if abs(angle) < 0.002'f32: return im
   if im.w > 480: return im.halve.spinBlur(angle).grow(im.w, im.h)
+  # The closure would copy the frame it captures; it ends before `im` does.
+  let im {.cursor.} = im
   let n = clamp(int(ceil(abs(angle) * 30)), 3, 16)
   let cx = im.w.float32 / 2
   let cy = im.h.float32 / 2
@@ -422,18 +600,30 @@ func mirrored(v, n: float32): float32 {.inline.} =
   n - abs(n - m)
 
 proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
-    frames: int, seed: uint32, color: C = black): Img =
+    frames: int, seed: uint32, color: C = black,
+    inEase = defaultEase, outEase = defaultEase): Img =
   ## `frame` counts frames into the transition, of its `frames`, for flicker
   ## that changes every frame and blur that spans one. `color` is the dip
-  ## color.
+  ## color; `inEase` and `outEase` shape a dissolve.
+  # The closures would copy every frame they capture; they end before they do.
+  let a {.cursor.} = a
+  let b {.cursor.} = b
+  let under {.cursor.} = under
   let (w, h) = (a.w, a.h)
+  # Some kinds read the pictures by index without clamping, so a smaller one
+  # would be read past its end.
+  doAssert b.w == w and b.h == h and under.w == w and under.h == h,
+    "transition pictures differ in size"
   let (fw, fh) = (w.float32, h.float32)
   let e = easeInOut(p)
   let fseed = seed + uint32(frame) * 7919'u32
   let mid = smooth(0.42, 0.58, p)
 
   case kind
-  of tkDissolve, tkCrossDissolveLegacy:
+  of tkDissolve:
+    result = mixImg(a, b, dissolveCurve(p, inEase, outEase))
+
+  of tkCrossDissolveLegacy:
     result = mixImg(a, b, p)
 
   of tkMorphCut:
@@ -450,23 +640,24 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
     result = mixImg(a.blur(r), b.blur(r), smooth(0.25, 0.75, p))
 
   of tkBurnAlpha:
-    let first = p < 0.5
+    let first = p < 0.5'f32
     let q = (if first: 2 * p else: 2 * p - 1)
     result.eachPixel(w, h):
       let src = (if first: a.get(x, y) else: b.get(x, y))
       let l = luma(src)
       let edge = (if first: q else: 1 - q)
-      let k = (if first: smooth(edge - 0.08, edge + 0.08, l)
-               else: smooth(edge - 0.08, edge + 0.08, l))
+      let k = (if first: smooth(edge - 0.08'f64, edge + 0.08'f64, l)
+               else: smooth(edge - 0.08'f64, edge + 0.08'f64, l))
       let glow = clamp01(1 - abs(l - edge) / 0.08'f32) * bell(p)
       c = mix(under.get(x, y), src, k) + (255'f32, 130'f32, 40'f32) * (glow * 0.7'f32)
 
   of tkDipToBlack, tkDipToWhite, tkDipToColor:
     let dip = (if kind == tkDipToBlack: black elif kind == tkDipToWhite: white
                else: color)
-    let first = p < 0.5
+    let first = p < 0.5'f32
     let k = (if first: smooth(0, 1, 2 * p) else: 1 - smooth(0, 1, 2 * p - 1))
-    let src = (if first: a else: b).blur(
+    let near {.cursor.} = (if first: a else: b)
+    let src = near.blur(
       if kind == tkDipToColor: bell(p) * fh / 40 else: 0'f32)
     result.eachPixel(w, h):
       c = mix(src.get(x, y), dip, k)
@@ -511,7 +702,7 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
       let row = min(rows - 1, int(y.float32 / bh))
       let delay = float32(col + row) / float32(cols + rows - 2) * 0.5'f32
       let t = easeInOut(clamp01((p - delay) / 0.5'f32))
-      let src = (if t < 0.5: a.unsafeAddr else: b.unsafeAddr)
+      let src = (if t < 0.5: a.addr else: b.addr)
       let s = (if t < 0.5: 1 - 2 * t else: 2 * t - 1)
       let ccx = (col.float32 + 0.5'f32) * bw
       let ccy = (row.float32 + 0.5'f32) * bh
@@ -527,7 +718,7 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
     let vertical = kind == tk3dSpinback
     let shrink = (if kind == tkFlipMotion: 0'f32 else: 0.25'f32 * bell(p))
     let first = angle < PI / 2
-    let src = (if first: a.unsafeAddr else: b.unsafeAddr)
+    let src = (if first: a.addr else: b.addr)
     let ang = (if first: angle else: angle - PI.float32)
     result.eachPixel(w, h):
       let sx = (x.float32 + 0.5'f32 - fw / 2) / (1 - shrink) + fw / 2
@@ -552,19 +743,19 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
         if cover > 0: c = cc
 
   of tkPopMotion:
-    let first = p < 0.5
+    let first = p < 0.5'f32
     let s = (if first: 1 - easeInBack(2 * p) else: easeOutBack(2 * p - 1))
-    let src = (if first: a.unsafeAddr else: b.unsafeAddr)
+    let src = (if first: a.addr else: b.addr)
     result.eachPixel(w, h):
       c = (if s > 1e-3: under.placeOver(src[], x, y, s, s, 0, 0, 0)
            else: under.get(x, y))
 
   of tkPullMotion, tkZoomBlur, tkCrossZoom:
-    let first = p < 0.5
+    let first = p < 0.5'f32
     let q = (if first: easeIn(2 * p) else: 1 - easeOut(2 * p - 1))
     let grow = (if kind == tkPullMotion: 1.5'f32 else: 0.6'f32)
     let s = 1 + q * grow
-    let src = (if first: a.unsafeAddr else: b.unsafeAddr)
+    let src = (if first: a.addr else: b.addr)
     var scaled: Img
     scaled.eachPixel(w, h):
       c = src[].sample((x.float32 + 0.5'f32 - fw / 2) / s + fw / 2,
@@ -576,10 +767,10 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
       c = mix(streaked.get(x, y), white, flash)
 
   of tkSpinMotion:
-    let first = p < 0.5
+    let first = p < 0.5'f32
     let q = (if first: easeIn(2 * p) else: 1 - easeOut(2 * p - 1))
     let angle = (if first: q else: -q) * PI.float32
-    let src = (if first: a.unsafeAddr else: b.unsafeAddr)
+    let src = (if first: a.addr else: b.addr)
     var turnedImg: Img
     turnedImg.eachPixel(w, h):
       c = under.placeOver(src[], x, y, 1 + 0.4'f32 * q, 1 + 0.4'f32 * q, angle, 0, 0)
@@ -603,17 +794,69 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
                  else: bell(p) * fw * 0.25'f32)
     let shift = -(if kind == tkPush: smooth(0, 1, p) else: e) * fw
     let dip = (if kind == tkTravelMotion: 1 - 0.12'f32 * bell(p) else: 1'f32)
-    let am = a.motion(speed, 0)
-    let bm = b.motion(speed, 0)
-    result.eachPixel(w, h):
-      let xx = (x.float32 + 0.5'f32 - fw / 2) / dip + fw / 2
-      let yy = (y.float32 + 0.5'f32 - fh / 2) / dip + fh / 2
-      if yy < 0 or yy >= fh:
-        c = under.get(x, y)
-      elif xx - shift < fw:
-        c = am.sample(xx - shift, yy)
-      else:
-        c = bm.sample(xx - shift - fw, yy)
+    # Without blur the pictures are used as they are, not copied.
+    var amOwn, bmOwn: Img
+    let rx = int(abs(speed) / 2)
+    if dip == 1:
+      # Each row samples at its own center, so the vertical half of
+      # `sample` mixes by 0 and only the source column varies, which a
+      # table per column gives once per frame.
+      var cols = newSeq[tuple[fromB: bool, x0, x1: int, tx: float32]](w)
+      var lo = [w, w]
+      var hi = [-1, -1]
+      for x in 0 ..< w:
+        let xx = (x.float32 + 0.5'f32 - fw / 2) / dip + fw / 2
+        let (fromB, sx) =
+          if xx - shift < fw: (false, xx - shift)
+          else: (true, xx - shift - fw)
+        let fx = sx - 0.5'f32
+        let x0 = floor(fx).int
+        let (c0, c1) = (clamp(x0, 0, w - 1), clamp(x0 + 1, 0, w - 1))
+        cols[x] = (fromB, c0, c1, fx - x0.float32)
+        lo[ord(fromB)] = min(lo[ord(fromB)], c0)
+        hi[ord(fromB)] = max(hi[ord(fromB)], c1)
+      # Together the two pictures show one frame's width, so blur only the
+      # columns each is read at.
+      if rx > 0 and lo[0] <= hi[0]: amOwn = blurAcross(a.addr, rx, lo[0], hi[0])
+      if rx > 0 and lo[1] <= hi[1]: bmOwn = blurAcross(b.addr, rx, lo[1], hi[1])
+      let pa = (if amOwn.px.len > 0: amOwn.pixels else: a.pixels)
+      let pb = (if bmOwn.px.len > 0: bmOwn.pixels else: b.pixels)
+      type Tap = tuple[src: ptr UncheckedArray[uint8], o0, o1: int, tx: float32]
+      var taps = newSeq[Tap](w)
+      for x in 0 ..< w:
+        let col = cols[x]
+        taps[x] = ((if col.fromB: pb else: pa), col.x0 * 3, col.x1 * 3, col.tx)
+      result = newImgUninit(w, h)
+      let dp = result.pixels
+      # Straight from the bytes, with `mix` and `put`'s steps in their order.
+      eachRows(h, proc (y0, y1: int) {.closure, gcsafe.} =
+        let (dp, w) = (dp, w)
+        let tp = cast[ptr UncheckedArray[Tap]](taps[0].addr)
+        for y in y0 ..< y1:
+          let row = y * w * 3
+          for x in 0 ..< w:
+            let t = tp[x]
+            for ch in 0 .. 2:
+              let l = t.src[row + t.o0 + ch].float32
+              let r = t.src[row + t.o1 + ch].float32
+              let d = (r - l) * t.tx
+              let v = l + d
+              dp[row + x * 3 + ch] = uint8(clamp(v + 0.5'f32, 0, 255)))
+    else:
+      if rx > 0:
+        amOwn = a.motion(speed, 0)
+        bmOwn = b.motion(speed, 0)
+      let am = (if rx > 0: addr amOwn else: a.addr)
+      let bm = (if rx > 0: addr bmOwn else: b.addr)
+      result.eachPixel(w, h):
+        let xx = (x.float32 + 0.5'f32 - fw / 2) / dip + fw / 2
+        let yy = (y.float32 + 0.5'f32 - fh / 2) / dip + fh / 2
+        if yy < 0 or yy >= fh:
+          c = under.get(x, y)
+        elif xx - shift < fw:
+          c = am[].sample(xx - shift, yy)
+        else:
+          c = bm[].sample(xx - shift - fw, yy)
 
   of tkChaos, tkGlitch, tkVhsDamage:
     let amp = bell(p)
@@ -626,7 +869,7 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
       if kind != tkVhsDamage and abs(p - 0.5'f32) < 0.3'f32 and
           hashi(band, step + 99, seed) < amp * 0.6'f32:
         useB = not useB
-      let src = (if useB: b.unsafeAddr else: a.unsafeAddr)
+      let src = (if useB: b.addr else: a.addr)
       var dx = 0'f32
       case kind
       of tkChaos:
@@ -662,9 +905,9 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
 
   of tkFlicker:
     let r = hashi(frame, 0, seed)
-    let showB = r < smooth(0.15, 0.85, p) or p > 0.85
+    let showB = r < smooth(0.15, 0.85, p) or p > 0.85'f32
     let flash = 1 + bell(p) * (hashi(frame, 1, seed) - 0.3'f32) * 0.9'f32
-    let src = (if showB: b.unsafeAddr else: a.unsafeAddr)
+    let src = (if showB: b.addr else: a.addr)
     result.eachPixel(w, h):
       c = src[].get(x, y) * flash
 
@@ -734,7 +977,7 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
         let phi = (k[2] - 180 * i.float32) * PI.float32 / 180 - turn
         instants[j].side[i] = KaleidoSide(mx: mx, my: my, f0x: f0x, f0y: f0y,
           r0: r0, cs: cos(phi), sn: sin(phi), scale: k[3 + i] / k[1] * fh)
-    let pics = [a.unsafeAddr, b.unsafeAddr]
+    let pics = [a.addr, b.addr]
     result.eachPixel(w, h):
       let qx = (x.float32 + 0.5'f32 - fw / 2) / fh
       let qy = (y.float32 + 0.5'f32 - fh / 2) / fh
@@ -780,9 +1023,9 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
         c = mix(a.sample(xx, yy), b.sample(xx, yy), smooth(0.3, 0.7, p))
 
   of tkTvPower:
-    let first = p < 0.5
+    let first = p < 0.5'f32
     let q = (if first: easeIn(2 * p) else: 1 - easeOut(2 * p - 1))
-    let src = (if first: a.unsafeAddr else: b.unsafeAddr)
+    let src = (if first: a.addr else: b.addr)
     let sy = max(0.004'f32, 1 - clamp01(q / 0.6'f32))
     let sx = max(0.004'f32, 1 - clamp01((q - 0.6'f32) / 0.4'f32))
     let boost = 1 + q * 1.5'f32
@@ -828,7 +1071,7 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
   of tkVrMobiusZoom:
     let k = bell(p)
     let mixed = mixImg(a, b, mid)
-    let src = mixed.unsafeAddr
+    let src = mixed.addr
     result.eachPixel(w, h):
       let dx = (u - 0.5'f32) * fw / fh
       let dy = v - 0.5'f32
@@ -841,7 +1084,7 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
   of tkBurnChroma:
     let ex = bell(p) * 3
     let mixed = mixImg(a, b, mid)
-    let src = mixed.unsafeAddr
+    let src = mixed.addr
     result.eachPixel(w, h):
       let cc = src[].get(x, y)
       let gains = [1 + ex * 1.3'f32, 1 + ex, 1 + ex * 0.7'f32]
@@ -985,9 +1228,9 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
       else: c = b.sample((u - edge) / max(1 - edge, 1e-3) * fw, y.float32 + 0.5'f32)
 
   of tkMotionCamera:
-    let first = p < 0.5
+    let first = p < 0.5'f32
     let q = (if first: easeIn(2 * p) else: 1 - easeOut(2 * p - 1))
-    let src = (if first: a.unsafeAddr else: b.unsafeAddr)
+    let src = (if first: a.addr else: b.addr)
     let angle = (if first: 1'f32 else: -1'f32) * q * 0.12'f32
     var moved: Img
     moved.eachPixel(w, h):
@@ -1053,8 +1296,8 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
     let border = fh * 0.025'f32
     let sMin = 0.72'f32
     let (scale, slide) =
-      if p < 0.3: (1 - (1 - sMin) * easeInOut(p / 0.3'f32), 0'f32)
-      elif p < 0.7: (sMin, easeInOut((p - 0.3'f32) / 0.4'f32))
+      if p < 0.3'f32: (1 - (1 - sMin) * easeInOut(p / 0.3'f32), 0'f32)
+      elif p < 0.7'f64: (sMin, easeInOut((p - 0.3'f32) / 0.4'f32))
       else: (sMin + (1 - sMin) * easeInOut((p - 0.7'f32) / 0.3'f32), 1'f32)
     let pitch = fw * scale + fw * 0.08'f32
     result.eachPixel(w, h):
@@ -1067,7 +1310,7 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
         let hh = fh * scale / 2
         if abs(px) < hw + border and abs(py) < hh + border:
           if abs(px) < hw and abs(py) < hh:
-            let src = (if side == 0: unsafeAddr a else: unsafeAddr b)
+            let src = (if side == 0: addr a else: addr b)
             c = src[].sample(px / scale + fw / 2, py / scale + fh / 2)
           else:
             c = white
@@ -1080,7 +1323,7 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
       let t = clamp01((p * 1.4'f32 - i.float32 / n.float32 * 0.4'f32))
       let angle = PI.float32 * easeInOut(t)
       let first = angle < PI / 2
-      let src = (if first: a.unsafeAddr else: b.unsafeAddr)
+      let src = (if first: a.addr else: b.addr)
       let k = abs(cos(angle))
       let cx = (i.float32 + 0.5'f32) * sw
       let off = (x.float32 + 0.5'f32 - cx) / max(k, 1e-3)
@@ -1239,8 +1482,8 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
   # their wipes have hard edges.
   of tkDipToBlackLegacy, tkDipToWhiteLegacy:
     let dip = (if kind == tkDipToBlackLegacy: black else: white)
-    let first = p < 0.5
-    let src = (if first: a.unsafeAddr else: b.unsafeAddr)
+    let first = p < 0.5'f32
+    let src = (if first: a.addr else: b.addr)
     let k = (if first: 2 * p else: 2 - 2 * p)
     result.eachPixel(w, h):
       c = mix(src[].get(x, y), dip, k)
@@ -1328,7 +1571,7 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
   of tkCrossZoomLegacy:
     # Zooms into the outgoing picture, then out of the incoming one.
     let z = 1 + 3 * (1 - abs(2 * p - 1))
-    let src = (if p < 0.5: a.unsafeAddr else: b.unsafeAddr)
+    let src = (if p < 0.5'f32: a.addr else: b.addr)
     var zoomed: Img
     zoomed.eachPixel(w, h):
       c = src[].sample((x.float32 + 0.5'f32 - fw / 2) / z + fw / 2,
@@ -1371,7 +1614,7 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
     # its back.
     let angle = PI.float32 * p
     let first = angle < PI / 2
-    let src = (if first: a.unsafeAddr else: b.unsafeAddr)
+    let src = (if first: a.addr else: b.addr)
     let ang = (if first: angle else: angle - PI.float32)
     result.eachPixel(w, h):
       let (cc, cover) = src[].turned(x.float32 + 0.5'f32, y.float32 + 0.5'f32,
@@ -1421,7 +1664,7 @@ proc render*(kind: TransitionKind, a, b, under: Img, p: float32, frame,
         let fv = dy * t
         if abs(fu) > fw / 2 or abs(fv) > fh / 2: continue
         bestT = t
-        let src = (if face == 0: a.unsafeAddr else: b.unsafeAddr)
+        let src = (if face == 0: a.addr else: b.addr)
         c = src[].sample(fu + fw / 2, fv + fh / 2)
 
   of tkConstantPower, tkExponentialFade:

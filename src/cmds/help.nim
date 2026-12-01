@@ -1,6 +1,6 @@
 import std/[strformat, strutils]
 import ../[cli, log]
-import ../util/[fun, term]
+import ../lib/[term, text]
 
 proc printHelp*(usage: string, opts: seq[OptDef]) {.noreturn.} =
   let termWidth = max(terminalWidth(), 40)
@@ -11,24 +11,23 @@ proc printHelp*(usage: string, opts: seq[OptDef]) {.noreturn.} =
   echo "Options:"
 
   for opt in opts:
-    if opt.hidden:
-      continue
-    var optStr = "    " & opt.names
-    if opt.metavar != "":
-      optStr &= " " & opt.metavar
+    if not opt.hidden:
+      var optStr = "    " & opt.names
+      if opt.metavar != "":
+        optStr &= " " & opt.metavar
 
-    if optStr.len >= optWidth:
-      echo optStr
-      let wrapped = wrapText(opt.help, helpWidth, 0)
-      for line in wrapped.split("\n"):
-        echo " ".repeat(optWidth) & line
-    else:
-      let padding = optWidth - optStr.len
-      let wrapped = wrapText(opt.help, helpWidth, optWidth)
-      let helpLines = wrapped.split("\n")
-      echo optStr & " ".repeat(padding) & helpLines[0]
-      for i in 1 ..< helpLines.len:
-        echo helpLines[i]
+      if optStr.len >= optWidth:
+        echo optStr
+        let wrapped = wrapText(opt.help, helpWidth, 0)
+        for line in wrapped.split("\n"):
+          echo " ".repeat(optWidth) & line
+      else:
+        let padding = optWidth - optStr.len
+        let wrapped = wrapText(opt.help, helpWidth, optWidth)
+        let helpLines = wrapped.split("\n")
+        echo optStr & " ".repeat(padding) & helpLines[0]
+        for i in 1 ..< helpLines.len:
+          echo helpLines[i]
 
   echo "\n    -h, --help" & " ".repeat(optWidth - 14) &
     wrapText("Show info about this program then exit", helpWidth, optWidth)
@@ -43,16 +42,17 @@ template parseArgs*(args: seq[string], opts: seq[OptDef], usage: string,
   ## what marks an unrecognized argument as a mistyped option rather than a
   ## positional; subcommands whose positionals never start with `-` pass "-".
   var expecting {.inject.} = coNone
+  var expectingKey {.inject.} = "" # the option as typed, for messages
   var parseOptions = true
   for key {.inject.} in args:
     if parseOptions and expecting == coNone and key == "--":
       parseOptions = false
-      continue
-    if parseOptions:
-      if genCliMacro(key, args, opts):
-        continue
-      if key in ["-h", "--help"]:
-        printHelp(usage, opts)
-      if key.startsWith(prefix):
-        error "Unknown option: " & key & optionDidYouMean(key, opts)
-    body
+    elif parseOptions and genCliMacro(key, args, opts):
+      expectingKey = key
+    else:
+      if parseOptions:
+        if key in ["-h", "--help"]:
+          printHelp(usage, opts)
+        if key.startsWith(prefix):
+          error "Unknown option: " & key & optionDidYouMean(key, opts)
+      body

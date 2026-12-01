@@ -1,11 +1,10 @@
 import std/[atomics, sets, strformat, strutils, tables]
 from std/math import round, hypot, ceil, floor, exp, sin, cos, ln, sqrt, PI
 from std/algorithm import sort, upperBound
-
 import ../[action, av, ffmpeg, graph, log, timeline]
-import ../util/[color, rational]
+import ../lib/dnorm16
+import ../util/[color, rational, speedmap]
 import ./[burnsubs, transition]
-import ../lib/[dnorm16, speedmap]
 
 func mod360(deg: float32): float32 {.inline.} =
   # Like `floorMod(deg, 360)`, but compiles to fdiv/floor/fma instead of a
@@ -16,17 +15,22 @@ type VideoFrame = object
   index: int
   src: ptr string
   effects: Actions
-  gen: bool      # source-less overlay (`add:confetti`): draw on a clear canvas
   local: int     # frame offset within the clip, for animated effects
   srcSecs: float
   dur: int       # clip length in frames
+  layer: int
+  win: int = -1  # the layer's transition window it is in, if any
   x: float32     # overlay placement (canvas pixels, sub-pixel); 0 for the base layer
   y: float32
   scale: float32 # overlay size multiplier; 1.0 for the base layer
+  gen: bool      # source-less overlay (`add:confetti`): draw on a clear canvas
   fit: bool      # no explicit `pos`: fit-and-center to the canvas like the base
-  layer: int
-  win: int = -1  # the layer's transition window it is in, if any
   incoming: bool # in its window, the clip coming in rather than going out
+
+func staticRotDeg(effects: Actions): float32 =
+  ## The clip's `rotate` angle, which `decodeClipFrame` applies.
+  for effect in effects:
+    if effect.kind == actRotate: return rotDeg(effect.rStart)
 
 # Identity of a configured effect filter graph: everything that determines the
 # graph's topology and arguments, as a flat value so the per-frame reuse check
@@ -43,7 +47,6 @@ type GraphKey = tuple
   col: uint32
 
 type MatteKey = tuple
-  valid: bool
   w, h: cint
   kind: ActionKind
   x, y, wd, ht, radius: int32
@@ -74,40 +77,6 @@ func packRGB(c: RGBColor): uint32 =
 # effects like zoom/rotate/pos are intentionally left full-frame).
 const confinable = {actBlur, actBrightness, actLuv, actInvert, actErosion,
   actAberration, actPixelate}
-
-func maskGray(a: Action): string =
-  ## geq luma expression (0..255) for the matte: opaque inside the shape, black
-  ## outside, with an optional `feather`-pixel soft edge; `invert` flips it.
-  ## Shape from `mRadius`: -1 = ellipse, 0 = sharp rect, >0 = rounded-rect px.
-  let f = a.mFeather.float
-  let cx = a.mX.float + a.mW.float / 2
-  let cy = a.mY.float + a.mH.float / 2
-  var cover: string # 0..1 coverage, 1 = fully inside
-  if a.mRadius < 0: # ellipse
-    let rx = a.mW.float / 2
-    let ry = a.mH.float / 2
-    let rr2 = &"pow((X-{cx})/{rx},2)+pow((Y-{cy})/{ry},2)"
-    if f <= 0:
-      cover = &"lte({rr2},1)"
-    else:
-      # Feather (px) -> a normalized-radius band centered on the edge (r=1).
-      let nf = f / ((rx + ry) / 2)
-      cover = &"clip(0.5+(1-sqrt({rr2}))/{nf},0,1)"
-  else:
-    # Rounded-box signed distance (>0 outside, 0 on edge). r=0 is a sharp rect;
-    # r is clamped to the half-extent so corners can't over-round.
-    let hx = a.mW.float / 2
-    let hy = a.mH.float / 2
-    let r = min(a.mRadius.float, min(hx, hy))
-    let qx = &"(abs(X-{cx})-{hx - r})"
-    let qy = &"(abs(Y-{cy})-{hy - r})"
-    let sdf = &"(hypot(max({qx},0),max({qy},0))+min(max({qx},{qy}),0)-{r})"
-    if f <= 0:
-      cover = &"lte({sdf},0)"
-    else:
-      # Ramp coverage across the f-px band centered on the edge (sdf=0).
-      cover = &"clip(0.5-({sdf})/{f},0,1)"
-  if a.mInvert: &"255*(1-({cover}))" else: &"255*({cover})"
 
 func isLeft(ax, ay, bx, by, px, py: float): float =
   (bx - ax) * (py - ay) - (px - ax) * (by - ay)
@@ -148,10 +117,7 @@ proc buildPolyMaskMatte(w, h: cint, effect: Action): ptr AVFrame =
   if av_frame_get_buffer(frame, 32) < 0: error "Bad buffer"
   if av_frame_make_writable(frame) < 0: error "Can't make frame writable"
   let outside = (if effect.mInvert: 255'u8 else: 0'u8)
-  let data = frame.data[0]
-  let stride = frame.linesize[0].int
-  template row(y: int): ptr UncheckedArray[uint8] =
-    cast[ptr UncheckedArray[uint8]](cast[int](data) + y * stride)
+  template row(y: int): ptr UncheckedArray[uint8] = frame.planeRow(0, y)
   for y in 0 ..< h.int:
     let r = row(y)
     for x in 0 ..< w.int: r[x] = outside
@@ -187,6 +153,50 @@ proc buildPolyMaskMatte(w, h: cint, effect: Action): ptr AVFrame =
       r[x] = uint8(clamp(round(g), 0.0, 255.0))
   frame
 
+proc buildMaskMatte(w, h: cint, effect: Action): ptr AVFrame =
+  ## A gray8 matte: white where the mask/effect applies, black elsewhere, with
+  ## an optional `feather`-pixel soft edge; `invert` flips it. Shape from
+  ## `mRadius`: -1 = ellipse, 0 = sharp rect, >0 = rounded-rect px.
+  let frame = av_frame_alloc()
+  if frame == nil: error "Bad buffer"
+  frame.format = AV_PIX_FMT_GRAY8.cint
+  frame.width = w
+  frame.height = h
+  if av_frame_get_buffer(frame, 32) < 0: error "Bad buffer"
+  let f = effect.mFeather.float
+  let cx = effect.mX.float + effect.mW.float / 2
+  let cy = effect.mY.float + effect.mH.float / 2
+  let hx = effect.mW.float / 2
+  let hy = effect.mH.float / 2
+  let ellipse = effect.mRadius < 0
+  # Feather (px) -> a normalized-radius band centered on the ellipse's edge.
+  let nf = f / ((hx + hy) / 2)
+  # r is clamped to the half-extent so corners can't over-round.
+  let r = min(effect.mRadius.float, min(hx, hy))
+  for y in 0 ..< h.int:
+    let row = frame.planeRow(0, y)
+    let dy = y.float - cy
+    for x in 0 ..< w.int:
+      let dx = x.float - cx
+      var cover: float # 0..1 coverage, 1 = fully inside
+      if ellipse:
+        let rr2 = (dx / hx) * (dx / hx) + (dy / hy) * (dy / hy)
+        cover =
+          if f <= 0: (if rr2 <= 1: 1.0 else: 0.0)
+          else: clamp(0.5 + (1 - sqrt(rr2)) / nf, 0.0, 1.0)
+      else:
+        # Rounded-box signed distance (>0 outside, 0 on edge).
+        let qx = abs(dx) - (hx - r)
+        let qy = abs(dy) - (hy - r)
+        let sdf = hypot(max(qx, 0), max(qy, 0)) + min(max(qx, qy), 0) - r
+        cover =
+          if f <= 0: (if sdf <= 0: 1.0 else: 0.0)
+          else: clamp(0.5 - sdf / f, 0.0, 1.0)
+      # A zero-sized shape divides by zero; its matte covers nothing.
+      if cover != cover: cover = 0
+      row[x] = uint8(round(if effect.mInvert: 255 * (1 - cover) else: 255 * cover))
+  frame
+
 # Keyframe index built from AVIndexEntry for efficient seeking
 type KeyframeIndex = object
   frames: seq[int] # sorted list of keyframe frame numbers
@@ -205,17 +215,22 @@ type
     ## timeline frame needs it at two places, as across a dissolve, so neither
     ## place makes the other seek back to a keyframe every frame.
     cn: InputContainer
-    ownsCn: bool                # opened for this decoder, not the media cache's
     decoder: ptr AVCodecContext
     held: ptr AVFrame           # last decoded frame, held for forward reuse
+    deint: Graph                # bwdif, from the first interlaced frame on
+    deintNext: ptr AVFrame      # decoded at a size change, while deint drains
     frameIndex: int             # current source position; -1 = none yet
     seekThreshold: int          # don't seek-ahead before this frame
     seekFrame: int              # frame we seeked from, for frames-saved debug
     lastSeekTarget: int         # -1 = no seek performed yet
     lastReqIndex: int           # last obj.index requested (held-frame reuse)
     loopBase: int               # source frames consumed by completed loops
-    hasSeekFrame: bool          # whether seekFrame holds a pending marker
     usedAt: int64               # timeline frame it last decoded for; -1 = never
+    deintW, deintH, deintFmt: cint # what deint was built for
+    ownsCn: bool                # opened for this decoder, not the media cache's
+    deintDone: bool             # deint has been sent end-of-stream
+    interlaced: bool            # has given an interlaced frame; seeks keep it
+    hasSeekFrame: bool          # whether seekFrame holds a pending marker
 
   SrcState = ref object
     kfFrames: seq[int]          # indexed keyframe frame numbers
@@ -228,6 +243,108 @@ type
     isStill: bool               # single-frame image source (logo/watermark)
 
 const maxDecoders = 4 # per source; past this a busy decoder seeks instead
+
+proc resetDeint(st: DecState) =
+  ## Drop the deinterlacer's frames, as a seek drops the decoder's.
+  st.deint.cleanup()
+  st.deint = nil
+  st.deintDone = false
+  if st.deintNext != nil:
+    av_frame_free(addr st.deintNext)
+
+type VideoSources* = ref object
+  ## Each source's decoders, with the frame each last gave, and its decoded
+  ## still, handed from one render to the next so a render at a frame the
+  ## last one reached doesn't seek and decode again. A source's first decoder
+  ## reads the media cache's container for it, so keep them together: forget
+  ## a source here when its container leaves the cache.
+  srcs: Table[ptr string, SrcState]
+
+proc free(s: SrcState) =
+  if s.still != nil:
+    av_frame_free(addr s.still)
+  for d in s.decoders:
+    if d.held != nil:
+      av_frame_free(addr d.held)
+    d.resetDeint()
+    avcodec_free_context(addr d.decoder)
+    if d.ownsCn: d.cn.close()
+  s.decoders.setLen(0)
+
+proc newVideoSources*(): VideoSources = VideoSources()
+
+proc forget*(vs: VideoSources, src: ptr string) =
+  ## Drop what `src` holds, as when its file changes.
+  if src in vs.srcs:
+    vs.srcs[src].free()
+    vs.srcs.del src
+
+proc close*(vs: VideoSources) =
+  for s in vs.srcs.values: s.free()
+  vs.srcs.clear()
+
+proc nextFrame(st: DecState, stream: ptr AVStream, frame: ptr AVFrame): bool =
+  ## Decode the next frame into `frame`, false at the end of the stream.
+  ## No encoder here codes fields (VideoToolbox can't at all), and effects and
+  ## scaling would blend the two, so interlaced pictures come out deinterlaced
+  ## by bwdif. It needs the frame after the one it outputs, so it runs one
+  ## frame behind the decoder; progressive sources never start it.
+  while true:
+    if st.deint != nil and st.deint.tryPull(frame):
+      if frame.pts != AV_NOPTS_VALUE:
+        frame.pts = av_rescale_q(frame.pts, st.deint.sinkTimeBase,
+          stream.time_base)
+      return true
+    if st.deintNext != nil:
+      # The old graph has given up its last frame; the new size starts fresh.
+      st.deint.cleanup()
+      st.deint = nil
+      av_frame_unref(frame)
+      av_frame_move_ref(frame, st.deintNext)
+      av_frame_free(addr st.deintNext)
+    elif st.deintDone:
+      return false
+    else:
+      var got = false
+      for _ in st.cn.flushDecode(stream.index.cint, st.decoder, frame):
+        got = true
+        break
+      if not got and st.deint != nil:
+        # flushDecode also stops on a decode error, after which decoding
+        # resumes; only the decoder's own end of stream ends bwdif's.
+        let ret = avcodec_receive_frame(st.decoder, frame)
+        if ret == 0:
+          got = true
+        elif ret == AVERROR_EOF:
+          st.deint.flush()
+          st.deintDone = true
+          continue
+      if not got:
+        return false
+      if st.deint != nil and (frame.width != st.deintW or
+          frame.height != st.deintH or frame.format != st.deintFmt):
+        # A graph can't change size: drain it, then start another.
+        st.deintNext = av_frame_alloc()
+        if st.deintNext == nil:
+          error "Could not allocate frame"
+        av_frame_move_ref(st.deintNext, frame)
+        st.deint.flush()
+        continue
+    if st.deint == nil:
+      if (frame.flags and 8) == 0: # AV_FRAME_FLAG_INTERLACED
+        return true
+      let tb = stream.time_base
+      st.deint = newGraph()
+      let bsrc = st.deint.add("buffer",
+        &"video_size={frame.width}x{frame.height}:pix_fmt={frame.format}:" &
+        &"time_base={tb.num}/{tb.den}:pixel_aspect=1/1:" &
+        &"colorspace={frame.colorspace}:range={frame.color_range}")
+      let filt = st.deint.add("bwdif", "mode=send_frame:parity=auto:deint=interlaced")
+      let bsink = st.deint.add("buffersink")
+      st.deint.linkNodes(bsrc, filt, bsink).configure()
+      (st.deintW, st.deintH, st.deintFmt) = (frame.width, frame.height, frame.format)
+      st.interlaced = true
+    st.deint.push(frame)
 
 proc newDecState(cn: InputContainer, decoder: ptr AVCodecContext,
     ownsCn: bool): DecState =
@@ -268,6 +385,13 @@ proc buildKeyframeIndex(stream: ptr AVStream, fps: float,
 func toInt(r: AVRational): int =
   (r.num div r.den).int
 
+proc newSwsCtx(): ptr SwsContext =
+  result = sws_alloc_context()
+  if result == nil:
+    error "Failed to allocate sws context"
+  # sws_alloc_context defaults to a single thread.
+  result.setOpt("threads", 0)
+
 proc reformat*(frame: ptr AVFrame, format: AVPixelFormat, width: cint = 0,
     height: cint = 0, ctx: ptr SwsContext = nil): ptr AVFrame =
   if frame == nil:
@@ -291,18 +415,25 @@ proc reformat*(frame: ptr AVFrame, format: AVPixelFormat, width: cint = 0,
   newFrame.height = dstHeight
   newFrame.pts = frame.pts
   newFrame.time_base = frame.time_base
+  newFrame.flags = frame.flags and (8 or 16).cint
   newFrame.color_primaries = frame.color_primaries
   newFrame.color_trc = frame.color_trc
   if srcFormat.isRgb == format.isRgb:
     newFrame.color_range = frame.color_range
     newFrame.colorspace = frame.colorspace
-  else:
+  elif format.isRgb or frame.colorspace in [0, 2]:
     # The matrix and range don't carry between RGB and YUV. An RGB source's
     # AVCOL_SPC_RGB tag on a YUV frame makes swscale copy the channels into
     # Y/U/V unconverted, a strong green/purple shift (#1289). Leave them
     # unspecified so swscale uses its defaults.
     newFrame.color_range = 0 # AVCOL_RANGE_UNSPECIFIED
     newFrame.colorspace = if format.isRgb: 0 else: 2 # AVCOL_SPC_RGB / UNSPECIFIED
+  else:
+    # An RGB frame tagged with a YUV matrix came from a decoder that did the
+    # YUV to RGB step itself (a browser VideoDecoder); converting back with
+    # the same matrix and range restores the stream's samples.
+    newFrame.color_range = frame.color_range
+    newFrame.colorspace = frame.colorspace
 
   var ret = av_frame_get_buffer(newFrame, 32)
   if ret < 0:
@@ -310,14 +441,9 @@ proc reformat*(frame: ptr AVFrame, format: AVPixelFormat, width: cint = 0,
 
   var ownedCtx: ptr SwsContext = nil
   let swsCtx =
-    if ctx != nil:
-      ctx
+    if ctx != nil: ctx
     else:
-      ownedCtx = sws_alloc_context()
-      if ownedCtx == nil:
-        error "Failed to allocate sws context"
-      # sws_alloc_context defaults to a single thread.
-      discard av_opt_set_int(ownedCtx, "threads", 0, 0)
+      ownedCtx = newSwsCtx()
       ownedCtx
 
   ret = sws_scale_frame(swsCtx, newFrame, frame)
@@ -330,8 +456,8 @@ proc reformat*(frame: ptr AVFrame, format: AVPixelFormat, width: cint = 0,
 
   return newFrame
 
-proc toImg(frame: ptr AVFrame): Img =
-  let rgb = frame.reformat(AV_PIX_FMT_RGB24)
+proc toImg(frame: ptr AVFrame, ctx: ptr SwsContext): Img =
+  let rgb = frame.reformat(AV_PIX_FMT_RGB24, ctx = ctx)
   result = Img(w: rgb.width.int, h: rgb.height.int)
   result.px = newSeq[uint8](result.w * result.h * 3)
   for y in 0 ..< result.h:
@@ -341,7 +467,7 @@ proc toImg(frame: ptr AVFrame): Img =
     var f = rgb
     av_frame_free(addr f)
 
-proc fromImg(im: Img, like: ptr AVFrame): ptr AVFrame =
+proc fromImg(im: Img, like: ptr AVFrame, ctx: ptr SwsContext): ptr AVFrame =
   ## `im` in the format and color tags of `like`, so the round trip through
   ## RGB uses the same matrix both ways.
   var rgb = av_frame_alloc()
@@ -354,7 +480,7 @@ proc fromImg(im: Img, like: ptr AVFrame): ptr AVFrame =
   if av_frame_get_buffer(rgb, 32) < 0: error "Could not allocate a transition frame"
   for y in 0 ..< im.h:
     copyMem(cast[pointer](cast[int](rgb.data[0]) + y * rgb.linesize[0].int),
-      unsafeAddr im.px[y * im.w * 3], im.w * 3)
+      addr im.px[y * im.w * 3], im.w * 3)
   if AVPixelFormat(like.format).isRgb:
     rgb.colorspace = like.colorspace
     rgb.color_range = like.color_range
@@ -370,11 +496,7 @@ proc fromImg(im: Img, like: ptr AVFrame): ptr AVFrame =
   result.color_primaries = like.color_primaries
   result.color_trc = like.color_trc
   if av_frame_get_buffer(result, 32) < 0: error "Could not allocate a transition frame"
-  var ctx = sws_alloc_context()
-  if ctx == nil: error "Failed to allocate sws context"
-  discard av_opt_set_int(ctx, "threads", 0, 0)
   let ret = sws_scale_frame(ctx, result, rgb)
-  sws_free_context(addr ctx)
   av_frame_free(addr rgb)
   if ret < 0: error "Failed to convert a transition frame"
 
@@ -394,7 +516,7 @@ type YuvTag = tuple[space, range: cint]
 
 const untagged: YuvTag = (2.cint, 0.cint)
 
-func tagOf(frame: ptr AVFrame): YuvTag = (frame.colorspace, frame.color_range)
+func tagOf(frame: ptr AVFrame): YuvTag {.inline.} = (frame.colorspace, frame.color_range)
 
 func toYuv(color: RGBColor, tag: YuvTag): tuple[y, u, v: uint8] =
   ## RGB -> YUV in `tag`'s matrix and range, shared by every solid-color write
@@ -432,19 +554,19 @@ proc fillBox(frame: ptr AVFrame, x, y, w, h: int32, color: RGBColor) =
   let y1 = clamp(y.int + h.int, 0, frame.height.int)
   if x0 >= x1 or y0 >= y1:
     return
-  for row in y0 ..< y1:
-    let p = cast[ptr UncheckedArray[uint8]](
-      cast[int](frame.data[0]) + row * frame.linesize[0].int)
+  for y in y0 ..< y1:
+    let p = frame.planeRow(0, y)
     for col in x0 ..< x1:
       p[col] = yv
-  for row in (y0 div 2) .. ((y1 - 1) div 2):
-    let u = cast[ptr UncheckedArray[uint8]](
-      cast[int](frame.data[1]) + row * frame.linesize[1].int)
-    let v = cast[ptr UncheckedArray[uint8]](
-      cast[int](frame.data[2]) + row * frame.linesize[2].int)
+  for y in (y0 div 2) .. ((y1 - 1) div 2):
+    let u = frame.planeRow(1, y)
+    let v = frame.planeRow(2, y)
     for col in (x0 div 2) .. ((x1 - 1) div 2):
       u[col] = uv
       v[col] = vv
+
+proc memset(p: pointer, c: cint, n: csize_t): pointer {.importc,
+    header: "<string.h>", discardable.}
 
 proc makeSolid(width: cint, height: cint, color: RGBColor,
     tag = untagged): ptr AVFrame =
@@ -470,28 +592,22 @@ proc makeSolid(width: cint, height: cint, color: RGBColor,
   let yLinesize: cint = frame.linesize[0]
 
   for y in 0 ..< height:
-    let row: ptr uint8 = cast[ptr uint8](cast[int](yData) + y.int * yLinesize.int)
-    let rowArray = cast[ptr UncheckedArray[uint8]](row)
-    for x in 0 ..< width:
-      rowArray[x] = yValue
+    memset(cast[pointer](cast[int](yData) + y.int * yLinesize.int),
+      yValue.cint, csize_t(width))
 
   let uData: ptr uint8 = frame.data[1]
   let uLinesize: cint = frame.linesize[1]
 
   for y in 0 ..< (height div 2):
-    let row: ptr uint8 = cast[ptr uint8](cast[int](uData) + y.int * uLinesize.int)
-    let rowArray = cast[ptr UncheckedArray[uint8]](row)
-    for x in 0 ..< (width div 2):
-      rowArray[x] = uValue
+    memset(cast[pointer](cast[int](uData) + y.int * uLinesize.int),
+      uValue.cint, csize_t((width div 2)))
 
   let vData: ptr uint8 = frame.data[2]
   let vLinesize: cint = frame.linesize[2]
 
   for y in 0 ..< (height div 2):
-    let row: ptr uint8 = cast[ptr uint8](cast[int](vData) + y.int * vLinesize.int)
-    let rowArray = cast[ptr UncheckedArray[uint8]](row)
-    for x in 0 ..< (width div 2):
-      rowArray[x] = vValue
+    memset(cast[pointer](cast[int](vData) + y.int * vLinesize.int),
+      vValue.cint, csize_t((width div 2)))
 
   return frame
 
@@ -635,8 +751,7 @@ proc fillChip(frame: ptr AVFrame, poly: Chip, color: RGBColor) =
         for sub in 0 ..< 4:
           addSpan(poly, float32(y) + (float32(sub) + 0.5'f32) * 0.25'f32,
             x0, n, 0.25'f32, cov[half])
-      let row = cast[ptr UncheckedArray[uint8]](
-        cast[int](frame.data[0]) + y * frame.linesize[0].int)
+      let row = frame.planeRow(0, y)
       for k in 0 ..< n:
         let c = cov[half][k]
         if c <= 0.002'f32:
@@ -658,23 +773,20 @@ proc fillChip(frame: ptr AVFrame, poly: Chip, color: RGBColor) =
         else:
           row[x] = uint8(float32(row[x]) * (1.0'f32 - c) +
             float32(yv) * c + 0.5'f32)
-    if rgba or not hit:
-      continue
-    # Chroma is half resolution, so one sample stands for a 2x2 luma block. Take
-    # the block's strongest coverage, or a thin sliver would lose its color.
-    let uRow = cast[ptr UncheckedArray[uint8]](
-      cast[int](frame.data[1]) + cy * frame.linesize[1].int)
-    let vRow = cast[ptr UncheckedArray[uint8]](
-      cast[int](frame.data[2]) + cy * frame.linesize[2].int)
-    for cx in (x0 div 2) .. ((x1 - 1) div 2):
-      var c = 0.0'f32
-      for k in (cx * 2 - x0) .. (cx * 2 + 1 - x0):
-        if k >= 0 and k < n:
-          c = max(c, max(cov[0][k], cov[1][k]))
-      if c <= 0.002'f32:
-        continue
-      uRow[cx] = uint8(float32(uRow[cx]) * (1.0'f32 - c) + float32(uv) * c + 0.5'f32)
-      vRow[cx] = uint8(float32(vRow[cx]) * (1.0'f32 - c) + float32(vv) * c + 0.5'f32)
+    if not rgba and hit:
+      # Chroma is half resolution, so one sample stands for a 2x2 luma block. Take
+      # the block's strongest coverage, or a thin sliver would lose its color.
+      let uRow = frame.planeRow(1, cy)
+      let vRow = frame.planeRow(2, cy)
+      for cx in (x0 div 2) .. ((x1 - 1) div 2):
+        var c = 0.0'f32
+        for k in (cx * 2 - x0) .. (cx * 2 + 1 - x0):
+          if k >= 0 and k < n:
+            c = max(c, max(cov[0][k], cov[1][k]))
+        if c <= 0.002'f32:
+          continue
+        uRow[cx] = uint8(float32(uRow[cx]) * (1.0'f32 - c) + float32(uv) * c + 0.5'f32)
+        vRow[cx] = uint8(float32(vRow[cx]) * (1.0'f32 - c) + float32(vv) * c + 0.5'f32)
 
 proc drawConfetti(frame: ptr AVFrame, act: Action, local: int, fps: float) =
   ## One frame of the confetti animation.
@@ -751,61 +863,57 @@ proc drawConfetti(frame: ptr AVFrame, act: Action, local: int, fps: float) =
     # Fired once per section, nothing replaced after it falls out. The stagger is
     # short against the whole burst, so it rips out but still reads as one pop.
     let t = t0 - uWhen * 0.4'f32
-    if t <= 0.0'f32:
-      continue
+    if t > 0.0'f32:
+      let decay = (1.0'f32 - exp(-k * t)) / k
+      let sway = h * (0.010'f32 + 0.020'f32 * uSway)
+      let freq = 0.5'f32 + uSpin
+      let px = x0 + vx0 * decay * h + sway * sin(tau * freq * t + uSway * tau)
+      let py = y0 + (vt * t + (vy0 - vt) * decay) * h
 
-    let decay = (1.0'f32 - exp(-k * t)) / k
-    let sway = h * (0.010'f32 + 0.020'f32 * uSway)
-    let freq = 0.5'f32 + uSpin
-    let px = x0 + vx0 * decay * h + sway * sin(tau * freq * t + uSway * tau)
-    let py = y0 + (vt * t + (vy0 - vt) * decay) * h
+      let size = h * (0.024'f32 + 0.024'f32 * uSize)
 
-    let size = h * (0.024'f32 + 0.024'f32 * uSize)
+      # Phrased positively so a non-finite piece is dropped rather than reaching
+      # an unchecked float -> int conversion. `size` bounds the outline.
+      if px + size >= 0.0'f32 and px - size <= w and
+          py + size >= 0.0'f32 and py - size <= h:
+        # Spin in-plane (Rz) while tumbling end over end (Rx) and edge to edge (Ry).
+        # The chip is flat, so local z = 0 collapses the three matrices to this;
+        # dropping z projects it, foreshortening a chip that turns away.
+        let spinZ = (1.5'f32 + 4.0'f32 * uSpin) * t + uPhase * tau
+        let turnX = (2.0'f32 + 5.0'f32 * uTumble) * t + uSize * tau
+        let turnY = (1.5'f32 + 4.0'f32 * uRoll) * t + uAim * tau
+        let ca = cos(spinZ)
+        let sa = sin(spinZ)
+        let cb = cos(turnX)
+        let sb = sin(turnX)
+        let cc = cos(turnY)
+        let sc = sin(turnY)
 
-    # Phrased positively so a non-finite piece is dropped rather than reaching
-    # an unchecked float -> int conversion. `size` bounds the outline.
-    if not (px + size >= 0.0'f32 and px - size <= w and
-            py + size >= 0.0'f32 and py - size <= h):
-      continue
+        var poly: Chip   # uShape sets the proportions: narrow strip to near-square
+        chipOutline(n, size * 0.5'f32, size * (0.22'f32 + 0.28'f32 * uShape), poly)
+        for j in 0 ..< 4:
+          let lx = poly[j].x * ca - poly[j].y * sa
+          let ly = poly[j].x * sa + poly[j].y * ca
+          poly[j] = (px + lx * cc + ly * sb * sc, py + ly * cb)
 
-    # Spin in-plane (Rz) while tumbling end over end (Rx) and edge to edge (Ry).
-    # The chip is flat, so local z = 0 collapses the three matrices to this;
-    # dropping z projects it, foreshortening a chip that turns away.
-    let spinZ = (1.5'f32 + 4.0'f32 * uSpin) * t + uPhase * tau
-    let turnX = (2.0'f32 + 5.0'f32 * uTumble) * t + uSize * tau
-    let turnY = (1.5'f32 + 4.0'f32 * uRoll) * t + uAim * tau
-    let ca = cos(spinZ)
-    let sa = sin(spinZ)
-    let cb = cos(turnX)
-    let sb = sin(turnX)
-    let cc = cos(turnY)
-    let sc = sin(turnY)
-
-    var poly: Chip   # uShape sets the proportions: narrow strip to near-square
-    chipOutline(n, size * 0.5'f32, size * (0.22'f32 + 0.28'f32 * uShape), poly)
-    for j in 0 ..< 4:
-      let lx = poly[j].x * ca - poly[j].y * sa
-      let ly = poly[j].x * sa + poly[j].y * ca
-      poly[j] = (px + lx * cc + ly * sb * sc, py + ly * cb)
-
-    let idx = min(palette.len - 1, int(hashUnit(n, 8) * float32(palette.len)))
-    var color = unpackRGB(palette[idx])
-    if act.cShimmer:
-      # cb*cc is how square-on the chip is to the viewer, so near 0 is edge-on:
-      # the angle that catches a light off to the side. Ramped, so the glint
-      # rolls through the turn.
-      const glintBelow = 0.25'f32
-      let facing = abs(cb * cc)
-      if facing < glintBelow:
-        color = towardWhite(color, (glintBelow - facing) / glintBelow)
-    fillChip(frame, poly, color)
+        let idx = min(palette.len - 1, int(hashUnit(n, 8) * float32(palette.len)))
+        var color = unpackRGB(palette[idx])
+        if act.cShimmer:
+          # cb*cc is how square-on the chip is to the viewer, so near 0 is edge-on:
+          # the angle that catches a light off to the side. Ramped, so the glint
+          # rolls through the turn.
+          const glintBelow = 0.25'f32
+          let facing = abs(cb * cc)
+          if facing < glintBelow:
+            color = towardWhite(color, (glintBelow - facing) / glintBelow)
+        fillChip(frame, poly, color)
 
 proc scaleWithPad(src: ptr AVFrame, targetW, targetH: int32,
-    bg: RGBColor, tag: YuvTag): ptr AVFrame =
+    bg: RGBColor, tag: YuvTag, swsCtx: var ptr SwsContext): ptr AVFrame =
   ## Scale src to fit within targetW x targetH preserving aspect ratio,
   ## centering with bg color padding. Returns a new YUV420P frame.
-  ## Uses sws_scale_frame + manual pixel copy to avoid filter graph NEON
-  ## crashes on Windows ARM64.
+  ## Uses sws_scale_frame rather than a filter graph to avoid NEON crashes
+  ## on Windows ARM64.
   let srcW = src.width
   let srcH = src.height
 
@@ -825,58 +933,45 @@ proc scaleWithPad(src: ptr AVFrame, targetW, targetH: int32,
   output.pts = src.pts
   output.time_base = src.time_base
 
-  # Scale + convert to YUV420P. Use a valid sws context but don't pre-allocate
-  # the destination buffer — sws_scale_frame calls av_frame_get_buffer itself
-  # when dst->data[0] is null, which avoids failures with unusual source frame
-  # layouts (e.g. dvvideo). A nil context is not safe in FFmpeg 8.1+.
-  var scaled = av_frame_alloc()
-  if scaled == nil:
-    av_frame_free(addr output)
-    error "Could not allocate scaled frame"
-  scaled.format = AV_PIX_FMT_YUV420P.cint
-  scaled.colorspace = tag.space
-  scaled.color_range = tag.range
-  scaled.width = scaledW
-  scaled.height = scaledH
-  # Propagate interlaced flags so sws_frame_setup doesn't reject mismatched frames.
-  # AV_FRAME_FLAG_INTERLACED = 1<<3, AV_FRAME_FLAG_TOP_FIELD_FIRST = 1<<4
-  scaled.flags = src.flags and (8 or 16).cint
-  var swsCtx = sws_alloc_context()
-  if swsCtx == nil:
-    av_frame_free(addr scaled)
-    av_frame_free(addr output)
-    error "Could not allocate sws context in scaleWithPad"
-  discard av_opt_set_int(swsCtx, "threads", 0, 0)
-  let scaleRet = sws_scale_frame(swsCtx, scaled, src)
-  sws_free_context(addr swsCtx)
-  if scaleRet < 0:
-    av_frame_free(addr scaled)
-    av_frame_free(addr output)
-    error &"Could not scale frame in scaleWithPad: {scaleRet}"
-
   # Even pixel offsets required for YUV420P chroma subsampling
   let ox = ((targetW - scaledW) div 2) and not 1.cint
   let oy = ((targetH - scaledH) div 2) and not 1.cint
 
-  for y in 0 ..< scaled.height.int:
-    let sp = cast[pointer](cast[int](scaled.data[0]) + y * scaled.linesize[0].int)
-    let dp = cast[pointer](cast[int](output.data[0]) + (oy.int + y) * output.linesize[
-        0].int + ox.int)
-    copyMem(dp, sp, scaled.width.int)
+  # Scale straight into the centered region: planes that point into `output`
+  # are buffers sws_scale_frame fills as given, and owning none, the view
+  # frees nothing of them.
+  var view = av_frame_alloc()
+  if view == nil:
+    av_frame_free(addr output)
+    error "Could not allocate scaled frame"
+  view.format = AV_PIX_FMT_YUV420P.cint
+  view.colorspace = tag.space
+  view.color_range = tag.range
+  view.width = scaledW
+  view.height = scaledH
+  # Propagate interlaced flags so sws_frame_setup doesn't reject mismatched frames.
+  # AV_FRAME_FLAG_INTERLACED = 1<<3, AV_FRAME_FLAG_TOP_FIELD_FIRST = 1<<4
+  view.flags = src.flags and (8 or 16).cint
+  for p in 0 .. 2:
+    let (dx, dy) = (if p == 0: (ox.int, oy.int) else: (ox.int div 2, oy.int div 2))
+    view.linesize[p] = output.linesize[p]
+    view.data[p] = cast[ptr uint8](cast[int](output.data[p]) +
+      dy * output.linesize[p].int + dx)
 
-  for y in 0 ..< (scaled.height div 2).int:
-    let sp = cast[pointer](cast[int](scaled.data[1]) + y * scaled.linesize[1].int)
-    let dp = cast[pointer](cast[int](output.data[1]) + ((oy div 2).int + y) *
-        output.linesize[1].int + (ox div 2).int)
-    copyMem(dp, sp, (scaled.width div 2).int)
-
-  for y in 0 ..< (scaled.height div 2).int:
-    let sp = cast[pointer](cast[int](scaled.data[2]) + y * scaled.linesize[2].int)
-    let dp = cast[pointer](cast[int](output.data[2]) + ((oy div 2).int + y) *
-        output.linesize[2].int + (ox div 2).int)
-    copyMem(dp, sp, (scaled.width div 2).int)
-
-  av_frame_free(addr scaled)
+  # One context for the render: it keeps its setup until the sizes or
+  # formats it's given change, which building one per frame repeated.
+  if swsCtx == nil:
+    swsCtx = sws_alloc_context()
+    if swsCtx == nil:
+      av_frame_free(addr view)
+      av_frame_free(addr output)
+      error "Could not allocate sws context in scaleWithPad"
+    swsCtx.setOpt("threads", 0)
+  let scaleRet = sws_scale_frame(swsCtx, view, src)
+  av_frame_free(addr view)
+  if scaleRet < 0:
+    av_frame_free(addr output)
+    error &"Could not scale frame in scaleWithPad: {scaleRet}"
   return output
 
 func scaledVideoResolution*(resolution: (int32, int32),
@@ -890,15 +985,18 @@ func scaledVideoResolution*(resolution: (int32, int32),
 
 proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     video: VideoSettings, myCache: MediaCache, startIndex = 0'i64,
-    stop: ptr Atomic[bool] = nil):
+    stop: ptr Atomic[bool] = nil, keep: VideoSources = nil):
     (ptr AVCodecContext, ptr AVStream, iterator(): (ptr AVFrame, int64)) =
   ## Frames from `startIndex` on. A set `stop` ends the iterator at its next
   ## call, freeing what it holds (a preview abandons a render this way).
+  ## With `keep`, sources' decoders come from it and stay in it at the end,
+  ## for the next render to pick up where this one left off.
 
   # One state object per source (decoders, seek bookkeeping, still/held frame
   # caches, loop accounting). Still-image sources (overlay logos/watermarks)
   # decode a single frame that is held for the clip's whole duration in `still`.
-  var srcs = initTable[ptr string, SrcState]()
+  let sources = (if keep != nil: keep else: newVideoSources())
+  template srcs: untyped = sources.srcs
   # Within a single timeline frame, two layers can reference the same source at
   # the same source-frame index (e.g. a clip composited over itself). The shared
   # per-source decoder can only be at one position, so memoize the raw decoded
@@ -909,18 +1007,19 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
   var pix_fmt = AV_PIX_FMT_YUV420P
   let targetFps = tl.tb
 
-  # Reference source for encoder config (color/pix_fmt/SAR): the base video
-  # layer's first clip. Don't derive this from uniqueSources iteration order,
-  # which is pointer-hash order over `ptr string` keys and so varies run-to-run
-  # (e.g. an `add:` overlay image could win over the actual video).
-  var firstSrc: ptr string = nil
-  if tl.v.len > 0 and tl.v[0].len > 0:
-    firstSrc = tl.v[0][0].src
+  for layer in tl.v:
+    for clip in layer:
+      if clip.src != nil and myCache.getContainer(clip.src).video.len == 0:
+        error &"{clip.src[]} has no video stream"
 
   for src in tl.uniqueSources:
     # getContainer turns a missing/unreadable source (e.g. `add:gone.mp4`)
     # into a clean error instead of an unhandled IOError.
     discard myCache.getContainer(src)
+    if src in srcs:
+      # Kept from an earlier render, whose frame numbers usedAt counts in.
+      for d in srcs[src].decoders: d.usedAt = -1
+      continue
 
     # Per-source state with mutable-decode defaults. Decoding always begins on a
     # keyframe, so frame 0 is always a valid seek point (observedKeyframes starts
@@ -929,39 +1028,39 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
 
     # Audio-only sources (e.g. the .mp3 behind a synthesized video canvas) have
     # no video stream to decode.
-    if myCache.cns[src].video.len == 0:
-      continue
-    if firstSrc == nil:
-      firstSrc = src
+    if myCache.cns[src].video.len > 0:
+      let decoderCtx = initDecoder(myCache.cns[src].video[0].codecpar)
+      decoderCtx.thread_type = FF_THREAD_FRAME or FF_THREAD_SLICE
+      srcs[src].decoders.add newDecState(myCache.cns[src], decoderCtx, false)
 
-    let decoderCtx = initDecoder(myCache.cns[src].video[0].codecpar)
-    decoderCtx.thread_type = FF_THREAD_FRAME or FF_THREAD_SLICE
-    srcs[src].decoders.add newDecState(myCache.cns[src], decoderCtx, false)
-
-    # An image source is a single still: an image codec read by an image
-    # demuxer, or a stream that reports exactly one frame. The demuxer check
-    # matters because these codecs also carry real video (MJPEG in avi/mov).
-    let vstream = myCache.cns[src].video[0]
-    let imageCodecs = [ID_PNG, ID_JPEG, ID_WEBP, ID_BMP, ID_TIFF]
-    let demuxer = $myCache.cns[src].formatContext.iformat.name
-    srcs[src].isStill = vstream.nb_frames == 1 or
-      (vstream.codecpar.codec_id in imageCodecs and
-      (demuxer == "image2" or demuxer.endsWith("_pipe")))
+      # An image source is a single still: an image codec read by an image
+      # demuxer, or a stream that reports exactly one frame. The demuxer check
+      # matters because these codecs also carry real video (MJPEG in avi/mov).
+      let vstream = myCache.cns[src].video[0]
+      let imageCodecs = [ID_PNG, ID_JPEG, ID_WEBP, ID_BMP, ID_TIFF]
+      let demuxer = $myCache.cns[src].formatContext.iformat.name
+      srcs[src].isStill = vstream.nb_frames == 1 or
+        (vstream.codecpar.codec_id in imageCodecs and
+        (demuxer == "image2" or demuxer.endsWith("_pipe")))
 
   let (targetWidth, targetHeight) = scaledVideoResolution(tl.res, video.scale)
-  var fxGraph: Graph = nil
-  var fxKey: GraphKey
-  var rotGraph: Graph = nil # static source rotation, applied before the fit
-  var rotKey: GraphKey
-  # Cached mask/confine mattes (gray8), rebuilt only when the region/size changes
-  # so the per-pixel shape math runs once, not every frame.
-  var maskMatte: ptr AVFrame = nil
-  var maskMatteKey: MatteKey
-  var confineMatte: ptr AVFrame = nil
-  var confineMatteKey: MatteKey
+  # Configured effect graphs, static source rotations included, one per key.
+  # A frame can run several (a chain like `blur,brightness`, or an effect on
+  # each layer), and a single slot would have them rebuild each other every
+  # frame. A graph is freed once a whole frame passes without it, so an
+  # animated effect, whose key changes every frame, holds at most two.
+  var fxGraphs: seq[tuple[key: GraphKey, graph: Graph, usedAt: int64]] = @[]
+  var fxGraph: Graph = nil # the one `withFxGraph` last selected
+  # Mask/confine mattes (gray8), one per shape and size so the per-pixel shape
+  # math runs once, not every frame, however many layers are masked. Freed
+  # like the graphs, once a whole frame passes without it.
+  var mattes: seq[tuple[key: MatteKey, matte: ptr AVFrame, usedAt: int64]] = @[]
   let needsScaling = video.scale != 1.0
 
   debug &"Creating video stream with codec: {video.codec}"
+  let wanted = initCodec(video.codec)
+  if wanted != nil and wanted.`type` != AVMEDIA_TYPE_VIDEO:
+    error &"{video.codec} isn't a video encoder"
   var (outputStream, encoderCtx) = output.addStream(video.codec, targetFps,
       lang = tl.langs[0], width = targetWidth, height = targetHeight)
   var codec = encoderCtx.codec
@@ -973,14 +1072,26 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
 
   encoderCtx.framerate = targetFps
   encoderCtx.thread_type = FF_THREAD_FRAME or FF_THREAD_SLICE
+  # FFmpeg's default is one thread, which only encoders with their own
+  # default (libx264) override. The web build's workers come from a fixed
+  # pool, so it keeps the default.
+  when not defined(emscripten):
+    encoderCtx.thread_count = 0
 
-  # For encoder config (colorspace/SAR/pix_fmt) prefer a real, non-still video
-  # source. An audio-only `add` timeline may have only still images over a
-  # synthesized background, in which case yuv420p defaults are used.
-  for s in tl.uniqueSources:
-    if myCache.cns[s].video.len > 0 and not srcs[s].isStill:
-      firstSrc = s
-      break
+  # Reference source for encoder config (color/pix_fmt/SAR): the first real,
+  # non-still video in layer and clip order, so the base layer wins. Not from
+  # uniqueSources, whose order follows the `ptr string` keys' addresses and so
+  # changes from run to run. An audio-only `add` timeline may have only still
+  # images over a synthesized background, in which case yuv420p defaults are
+  # used.
+  var firstSrc: ptr string = nil
+  block pick:
+    for layer in tl.v:
+      for clip in layer:
+        let s = clip.src
+        if s != nil and myCache.cns[s].video.len > 0 and not srcs[s].isStill:
+          firstSrc = s
+          break pick
 
   # Don't inherit color tags / SAR from a still image. PNGs are tagged full-range
   # (which makes the H.264 encoder emit deprecated yuvj420p), so when the only
@@ -1007,12 +1118,6 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     let sar = av_guess_sample_aspect_ratio(src.formatContext, src.video[0], nil)
     if sar.isValid:
       encoderCtx.sample_aspect_ratio = sar
-
-  # The format frames will arrive in, or NONE when the timeline carries no video
-  # source at all and every frame is synthesized.
-  let srcPixFmt =
-    if firstSrc != nil: AVPixelFormat(myCache.cns[firstSrc].video[0].codecpar.format)
-    else: AV_PIX_FMT_NONE
 
   if video.bitrate >= 0:
     encoderCtx.bit_rate = video.bitrate
@@ -1042,9 +1147,11 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
         st.kfInterval = kf.avgInterval
         st.hasKfIndex = kf.hasIndex
         if kf.hasIndex:
-          debug &"Source {src[]}: {kf.frames.len} keyframes indexed, avg interval: {kf.avgInterval} frames"
+          debug &"Source {src[]}: {kf.frames.len} keyframes indexed, " &
+            &"avg interval: {kf.avgInterval} frames"
         else:
-          debug &"Source {src[]}: no index entries, using estimated interval: {kf.avgInterval} frames"
+          debug &"Source {src[]}: no index entries, using estimated " &
+            &"interval: {kf.avgInterval} frames"
 
       if src == firstSrc and not st.isStill and
           encoderCtx.pix_fmt != AV_PIX_FMT_NONE:
@@ -1084,11 +1191,15 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
   codec = encoderCtx.codec
 
   if codec.id == ID_HEVC:
-    discard av_opt_set(encoderCtx.priv_data, "x265-params", "log-level=error", 0)
+    encoderCtx.priv_data.setOpt("x265-params", "log-level=error")
+  if codec.id == ID_VP9:
+    # libvpx splits a frame among its threads by tile columns alone, a few
+    # at most at HD sizes; row-mt lets them share the rows as well.
+    encoderCtx.priv_data.setOpt("row-mt", 1)
   if video.crf >= 0:
-    discard av_opt_set_int(encoderCtx.priv_data, "crf", video.crf.cint, 0)
+    encoderCtx.priv_data.setOpt("crf", video.crf)
   if video.preset != "":
-    discard av_opt_set(encoderCtx.priv_data, "preset", cstring(video.preset), 0)
+    encoderCtx.priv_data.setOpt("preset", video.preset)
 
   if video.gop >= 1:
     encoderCtx.gop_size = video.gop.cint
@@ -1136,29 +1247,39 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
   proc bufArgsOf(frame: ptr AVFrame): string =
     ## Buffer-source args for feeding `frame` into a graph; only built when a
     ## graph is actually (re)configured, never on the per-frame reuse path.
-    &"video_size={frame.width}x{frame.height}:pix_fmt={$AVPixelFormat(frame.format)}:time_base={graphTb}:pixel_aspect=1/1"
+    &"video_size={frame.width}x{frame.height}:" &
+      &"pix_fmt={$AVPixelFormat(frame.format)}:time_base={graphTb}:pixel_aspect=1/1"
 
   # Scaling has stable input/output geometry, so keep one libswscale
   # context instead of sending every frame through a filter graph.
   var scaleCtx: ptr SwsContext = nil
+  var padCtx: ptr SwsContext = nil # scaleWithPad's
   if needsScaling:
     scaleCtx = sws_alloc_context()
     if scaleCtx == nil:
       error "Failed to allocate proxy scale sws context"
-    discard av_opt_set_int(scaleCtx, "threads", 0, 0)
+    scaleCtx.setOpt("threads", 0)
 
-  # Create a persistent sws context for the per-frame pixel format conversion.
-  # Reusing it avoids the per-frame alloc/init overhead of the new sws API.
-  var reformatCtx: ptr SwsContext = nil
-  if pix_fmt != srcPixFmt:
-    reformatCtx = sws_alloc_context()
-    if reformatCtx == nil:
-      error "Failed to allocate reformat sws context"
-    discard av_opt_set_int(reformatCtx, "threads", 0, 0)
+  # One sws context for the per-frame pixel format conversion. It is kept
+  # even when the stream's format matches the output: a decoder may still
+  # hand back another layout (a browser's NV12 for a yuv420p stream), and
+  # swscale only initializes the context on the first frame that needs it.
+  var reformatCtx = sws_alloc_context()
+  if reformatCtx == nil:
+    error "Failed to allocate reformat sws context"
+  reformatCtx.setOpt("threads", 0)
 
   # Allocated on the first zoom; swscale rebuilds it itself when the geometry
   # changes, so a constant zoom pays the init cost once.
   var zoomCtx: ptr SwsContext = nil
+  # Likewise for per-frame conversions elsewhere, each kept to one direction
+  # so its geometry and formats stay put from frame to frame.
+  var fxConvCtx: ptr SwsContext = nil # an effect's format
+  var overlayCtx: ptr SwsContext = nil # a sub-pixel overlay's scale
+  var toRgbCtx: ptr SwsContext = nil # into a transition
+  var fromRgbCtx: ptr SwsContext = nil # out of a transition
+  template lazyCtx(c: var ptr SwsContext): ptr SwsContext =
+    (if c == nil: c = newSwsCtx(); c)
 
   var framesSaved = 0
   var frameNo = -1'i64 # the timeline frame being built
@@ -1170,10 +1291,51 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
   var objList: seq[VideoFrame] = @[]
   var lastProcessedFrame: ptr AVFrame = nil
   var burner = SubBurner()
-  var lastFrameIndex = -1
+  # What the cached single-layer frame was decoded from: (src, index, rotate).
+  var lastDecoded: (ptr string, int, float32) = (nil, -1, 0.0'f32)
   let isLinear = tl.isLinear
 
   debug &"isLinear: {isLinear}"
+
+  proc cachedFxGraph(key: GraphKey): Graph =
+    ## The configured graph for `key`, marked as used by this frame, or nil.
+    for e in fxGraphs.mitems:
+      if e.key == key:
+        e.usedAt = frameNo
+        return e.graph
+    nil
+
+  # Point `fxGraph` at the graph for `key`. When there is none yet, `build`
+  # must add nodes to the new, empty `fxGraph` and configure it.
+  template withFxGraph(key: GraphKey, build: untyped) =
+    let k = key
+    fxGraph = cachedFxGraph(k)
+    if fxGraph == nil:
+      fxGraph = newGraph()
+      build
+      fxGraphs.add (k, fxGraph, frameNo)
+
+  proc dropIdleFxGraphs() =
+    ## Free the graphs the previous frame didn't use.
+    var kept = 0
+    for i in 0 ..< fxGraphs.len:
+      if fxGraphs[i].usedAt >= frameNo - 1:
+        fxGraphs[kept] = fxGraphs[i]
+        inc kept
+      else:
+        fxGraphs[i].graph.cleanup()
+    fxGraphs.setLen(kept)
+
+  proc dropIdleMattes() =
+    ## Free the mattes the previous frame didn't use.
+    var kept = 0
+    for i in 0 ..< mattes.len:
+      if mattes[i].usedAt >= frameNo - 1:
+        mattes[kept] = mattes[i]
+        inc kept
+      else:
+        av_frame_free(addr mattes[i].matte)
+    mattes.setLen(kept)
 
   proc keyOverBg(frame0: ptr AVFrame, effect: Action): ptr AVFrame =
     var frame = frame0
@@ -1205,38 +1367,23 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     av_frame_free(addr bgFrame)
     av_frame_free(addr frame)
 
-  proc buildMaskMatte(w, h: cint, effect: Action): ptr AVFrame =
-    ## A gray8 matte: white where the mask/effect applies, black elsewhere, with
-    ## a feathered ramp between. Built once per (region, size) and cached.
-    var black = makeSolid(w, h, RGBColor(red: 0, green: 0, blue: 0))
-    black.pts = 0
-    let g = newGraph()
-    let src = g.add("buffer", bufArgsOf(black))
-    let geq = g.add("geq", &"lum={maskGray(effect)}")
-    let toGray = g.add("format", "pix_fmts=gray8")
-    let sink = g.add("buffersink")
-    g.linkNodes(src, geq, toGray, sink).configure()
-    g.push(black)
-    result = g.pull()
-    g.cleanup()
-    av_frame_free(addr black)
-
-  proc cachedMatte(cache: var ptr AVFrame, key: var MatteKey,
-      frame: ptr AVFrame, effect: Action): ptr AVFrame =
-    ## Return the cached matte for `effect` at `frame`'s size, rebuilding only
-    ## when the region/feather/size/points change. Caller must NOT free the
-    ## result.
-    let k: MatteKey = (valid: true, w: frame.width, h: frame.height,
+  proc cachedMatte(frame: ptr AVFrame, effect: Action): ptr AVFrame =
+    ## The matte for `effect` at `frame`'s size, built when there is none yet.
+    ## Caller must NOT free the result.
+    let k: MatteKey = (w: frame.width, h: frame.height,
       kind: effect.kind, x: effect.mX, y: effect.mY, wd: effect.mW, ht: effect.mH,
       radius: effect.mRadius, feather: effect.mFeather, invert: effect.mInvert,
       polyXs: effect.mPolyXs, polyYs: effect.mPolyYs)
-    if cache == nil or key != k:
-      if cache != nil: av_frame_free(addr cache)
-      cache = (if effect.kind in {actMaskPoly, actConfinePoly}:
-          buildPolyMaskMatte(frame.width, frame.height, effect)
-        else: buildMaskMatte(frame.width, frame.height, effect))
-      key = k
-    cache
+    for e in mattes.mitems:
+      if e.key == k:
+        e.usedAt = frameNo
+        return e.matte
+    let matte =
+      if effect.kind in {actMaskPoly, actConfinePoly}:
+        buildPolyMaskMatte(frame.width, frame.height, effect)
+      else: buildMaskMatte(frame.width, frame.height, effect)
+    mattes.add (k, matte, frameNo)
+    matte
 
   proc alphamergeOnto(frame0, matte: ptr AVFrame): ptr AVFrame =
     ## Set `frame`'s alpha from the gray matte (cheap; no per-pixel geq).
@@ -1348,20 +1495,14 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     template sample(e: Action, kf: seq[float32], kt: seq[KfTime]): float32 =
       e.ramp(kf, kt, frameSpan(clipDur, fps)).at(local)
 
-    # Run `frame` through the effect graph identified by `key`, reusing the
-    # previous graph when the key matches; `build` must add nodes to `fxGraph`
-    # and configure it. When the active `confine` covers this effect, run it on a
-    # copy and merge only the masked region back over the untouched frame.
+    # Run `frame` through the effect graph identified by `key`, which `build`
+    # makes as `withFxGraph` says. When the active `confine` covers this effect,
+    # run it on a copy and merge only the masked region back over the untouched
+    # frame.
     template runFx(key: GraphKey, build: untyped) =
-      let k = key
-      if fxKey != k:
-        if fxGraph != nil:
-          fxGraph.cleanup()
-        fxGraph = newGraph()
-        build
-        fxKey = k
+      withFxGraph(key, build)
       if confineThis:
-        let matte = cachedMatte(confineMatte, confineMatteKey, frame, confineEffect)
+        let matte = cachedMatte(frame, confineEffect)
         let saved = av_frame_clone(frame)
         fxGraph.push(frame)
         av_frame_free(addr frame)
@@ -1378,25 +1519,25 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
       confineThis = confineActive and effect.kind in confinable
       case effect.kind:
       of actSpeed, actVolume, actDeesser, actDuck, actPitch, actTone, actConvolve,
-          actPos, actRotate, actLoop: discard
+          actHighpass, actLowpass, actDehum, actPos, actRotate, actLoop: discard
       of actScale, actTurn:
         # An overlay is scaled and turned where it's placed, about its center.
-        if isOverlay or placeDone: continue
-        placeDone = true
-        let (sx, sy, deg) = scaleTurnOf(effects)
-        if sx == 1.0'f32 and sy == 1.0'f32 and mod360(deg) == 0: continue
-        let w = frame.width
-        let h = frame.height
-        let sw = max(2.cint, cint(round(w.float32 * sx))) and not 1.cint
-        let sh = max(2.cint, cint(round(h.float32 * sy))) and not 1.cint
-        runFx(fxId(actScale, frame, f0 = sx, f1 = deg, f2 = sy)):
-          # rotate turns about the center of a frame of the canvas's size,
-          # cropping what's past it and filling what's uncovered with bg.
-          let nodes = @[fxGraph.add("buffer", bufArgsOf(frame)),
-            fxGraph.add("scale", &"{sw}:{sh}"),
-            fxGraph.add("rotate", &"a={deg}*PI/180:ow={w}:oh={h}:c={bg}"),
-            fxGraph.add("buffersink")]
-          fxGraph.linkNodes(nodes).configure()
+        if not (isOverlay or placeDone):
+          placeDone = true
+          let (sx, sy, deg) = scaleTurnOf(effects)
+          if not (sx == 1.0'f32 and sy == 1.0'f32 and mod360(deg) == 0):
+            let w = frame.width
+            let h = frame.height
+            let sw = max(2.cint, cint(round(w.float32 * sx))) and not 1.cint
+            let sh = max(2.cint, cint(round(h.float32 * sy))) and not 1.cint
+            runFx(fxId(actScale, frame, f0 = sx, f1 = deg, f2 = sy)):
+              # rotate turns about the center of a frame of the canvas's size,
+              # cropping what's past it and filling what's uncovered with bg.
+              let nodes = @[fxGraph.add("buffer", bufArgsOf(frame)),
+                fxGraph.add("scale", &"{sw}:{sh}"),
+                fxGraph.add("rotate", &"a={deg}*PI/180:ow={w}:oh={h}:c={bg}"),
+                fxGraph.add("buffersink")]
+              fxGraph.linkNodes(nodes).configure()
       of actSpin:
         let rate = effect.sRate
         let startDeg = rotDeg(effect.sStart)
@@ -1423,62 +1564,61 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
         if not isOverlay:
           # Base layer must stay canvas-sized: shrink the contained square back
           # to the original frame size, centered with bg padding.
-          let fitted = scaleWithPad(frame, w, h, tl.bg, solidTag)
+          let fitted = scaleWithPad(frame, w, h, tl.bg, solidTag, padCtx)
           if fitted != frame:
             av_frame_free(addr frame)
             frame = fitted
       of actZoom:
         let z = sample(effect, effect.kf, effect.kt)
-        if z == 1.0:
-          continue
-        let origW = frame.width
-        let origH = frame.height
-        if zoomCtx == nil:
-          zoomCtx = sws_alloc_context()
+        if z != 1.0'f32:
+          let origW = frame.width
+          let origH = frame.height
           if zoomCtx == nil:
-            error "Failed to allocate zoom sws context"
-          discard av_opt_set_int(zoomCtx, "threads", 0, 0)
-        let scaledW = max(cint(float(origW) * z), 2)
-        let scaledH = max(cint(float(origH) * z), 2)
-        if z > 1.0:
-          # Scale only the source region that stays visible instead of the whole
-          # frame, which at z=3 is 9x the pixels. The window is then placed
-          # where the full-frame scale would have put it, in output pixels, so
-          # an animated zoom doesn't step by whole source pixels.
-          if AVPixelFormat(frame.format).isBitstream:
-            # Cropping moves data pointers, which can't land mid-byte, so
-            # FFmpeg skips the left and top crop for 1-bit formats.
-            let gray = frame.reformat(AV_PIX_FMT_GRAY8)
-            av_frame_free(addr frame)
-            frame = gray
-          let d = av_pix_fmt_desc_get(AVPixelFormat(frame.format))
-          let hstep = 1.cint shl d.log2_chroma_w
-          let vstep = 1.cint shl d.log2_chroma_h
-          let x = zoomSpan(origW, scaledW, hstep)
-          let y = zoomSpan(origH, scaledH, vstep)
-          cropView(frame, x.start, y.start, origW - x.start - x.len,
-            origH - y.start - y.len)
-          let scaledFrame = frame.reformat(AVPixelFormat(frame.format),
-            x.scaledLen, y.scaledLen, zoomCtx)
-          if scaledFrame != frame:
-            av_frame_free(addr frame)
-            frame = scaledFrame
-          let cx = clamp(cint(round(x.offset / float(hstep))) * hstep, 0,
-            (x.scaledLen - origW) div hstep * hstep)
-          let cy = clamp(cint(round(y.offset / float(vstep))) * vstep, 0,
-            (y.scaledLen - origH) div vstep * vstep)
-          cropView(frame, cx, cy, x.scaledLen - origW - cx, y.scaledLen - origH - cy)
-        else:
-          let scaledFrame = frame.reformat(AVPixelFormat(frame.format), scaledW,
-            scaledH, zoomCtx)
-          if scaledFrame != frame:
-            av_frame_free(addr frame)
-            frame = scaledFrame
-          runFx(fxId(actZoom, frame, i0 = origW.int32, i1 = origH.int32)):
-            let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
-            let pad = fxGraph.add("pad", &"{origW}:{origH}:-1:-1:color={bg}")
-            let bufferSink = fxGraph.add("buffersink")
-            fxGraph.linkNodes(bufferSrc, pad, bufferSink).configure()
+            zoomCtx = sws_alloc_context()
+            if zoomCtx == nil:
+              error "Failed to allocate zoom sws context"
+            zoomCtx.setOpt("threads", 0)
+          let scaledW = max(cint(float(origW) * z), 2)
+          let scaledH = max(cint(float(origH) * z), 2)
+          if z > 1.0:
+            # Scale only the source region that stays visible instead of the whole
+            # frame, which at z=3 is 9x the pixels. The window is then placed
+            # where the full-frame scale would have put it, in output pixels, so
+            # an animated zoom doesn't step by whole source pixels.
+            if AVPixelFormat(frame.format).isBitstream:
+              # Cropping moves data pointers, which can't land mid-byte, so
+              # FFmpeg skips the left and top crop for 1-bit formats.
+              let gray = frame.reformat(AV_PIX_FMT_GRAY8)
+              av_frame_free(addr frame)
+              frame = gray
+            let d = av_pix_fmt_desc_get(AVPixelFormat(frame.format))
+            let hstep = 1.cint shl d.log2_chroma_w
+            let vstep = 1.cint shl d.log2_chroma_h
+            let x = zoomSpan(origW, scaledW, hstep)
+            let y = zoomSpan(origH, scaledH, vstep)
+            cropView(frame, x.start, y.start, origW - x.start - x.len,
+              origH - y.start - y.len)
+            let scaledFrame = frame.reformat(AVPixelFormat(frame.format),
+              x.scaledLen, y.scaledLen, zoomCtx)
+            if scaledFrame != frame:
+              av_frame_free(addr frame)
+              frame = scaledFrame
+            let cx = clamp(cint(round(x.offset / float(hstep))) * hstep, 0,
+              (x.scaledLen - origW) div hstep * hstep)
+            let cy = clamp(cint(round(y.offset / float(vstep))) * vstep, 0,
+              (y.scaledLen - origH) div vstep * vstep)
+            cropView(frame, cx, cy, x.scaledLen - origW - cx, y.scaledLen - origH - cy)
+          else:
+            let scaledFrame = frame.reformat(AVPixelFormat(frame.format), scaledW,
+              scaledH, zoomCtx)
+            if scaledFrame != frame:
+              av_frame_free(addr frame)
+              frame = scaledFrame
+            runFx(fxId(actZoom, frame, i0 = origW.int32, i1 = origH.int32)):
+              let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
+              let pad = fxGraph.add("pad", &"{origW}:{origH}:-1:-1:color={bg}")
+              let bufferSink = fxGraph.add("buffersink")
+              fxGraph.linkNodes(bufferSrc, pad, bufferSink).configure()
       of actHflip, actVflip, actInvert, actErosion:
         runFx(fxId(effect.kind, frame)):
           let filterName = case effect.kind
@@ -1492,134 +1632,127 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
           fxGraph.linkNodes(bufferSrc, filt, bufferSink).configure()
       of actBlur:
         let sigma = sample(effect, effect.kf, effect.kt)
-        if sigma <= 0.0:
-          continue
-        runFx(fxId(actBlur, frame, f0 = sigma)):
-          let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
-          let filt = fxGraph.add("gblur", &"sigma={sigma}")
-          let bufferSink = fxGraph.add("buffersink")
-          fxGraph.linkNodes(bufferSrc, filt, bufferSink).configure()
+        if sigma > 0.0'f32:
+          runFx(fxId(actBlur, frame, f0 = sigma)):
+            let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
+            let filt = fxGraph.add("gblur", &"sigma={sigma}")
+            let bufferSink = fxGraph.add("buffersink")
+            fxGraph.linkNodes(bufferSrc, filt, bufferSink).configure()
       of actBrightness:
         let b = sample(effect, effect.kf, effect.kt)
-        if b == 0.0'f32:
-          continue
-        let shift = b * 255.0'f32
-        runFx(fxId(actBrightness, frame, f0 = shift)):
-          let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
-          let toRgb = fxGraph.add("format", "pix_fmts=rgb24")
-          let expr = brightnessLutExpr(b)
-          let lut = fxGraph.add("lutrgb", &"r={expr}:g={expr}:b={expr}")
-          let toOrig = fxGraph.add("format", &"pix_fmts={$AVPixelFormat(frame.format)}")
-          let bufferSink = fxGraph.add("buffersink")
-          fxGraph.linkNodes(bufferSrc, toRgb, lut, toOrig, bufferSink).configure()
-      of actLuv:
-        if (effect.brighthue == luvBrighthueId and
-            effect.contrast == luvContrastId and
-            effect.saturation == luvSaturationId):
-          continue
-
-        let b = effect.brighthue
-        let c = effect.contrast
-        let s = effect.saturation
-        runFx(fxId(actLuv, frame, f0 = b, f1 = c, f2 = s)):
-          let expr = luvLutExprs(b, c, s)
-          let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
-          let toYuv = fxGraph.add("format", "pix_fmts=yuv444p")
-          let lut = fxGraph.add("lutyuv", &"y={expr.y}:u={expr.u}:v={expr.v}")
-          let toOrig = fxGraph.add("format", &"pix_fmts={$AVPixelFormat(frame.format)}")
-          let bufferSink = fxGraph.add("buffersink")
-          fxGraph.linkNodes(bufferSrc, toYuv, lut, toOrig, bufferSink).configure()
-      of actOpacity:
-        let o = sample(effect, effect.kf, effect.kt)
-        if o >= 1.0'f32:
-          continue
-        if isOverlay:
-          runFx(fxId(actOpacity, frame, overlay = true, f0 = o)):
-            let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
-            let toRgba = fxGraph.add("format", "pix_fmts=rgba")
-            let lut = fxGraph.add("lutrgb", &"a=val*{o}")
-            let bufferSink = fxGraph.add("buffersink")
-            fxGraph.linkNodes(bufferSrc, toRgba, lut, bufferSink).configure()
-        else:
-          runFx(fxId(actOpacity, frame, f0 = o)):
-            let bgR = (1.0'f32 - o) * float32(bgRgb.red)
-            let bgG = (1.0'f32 - o) * float32(bgRgb.green)
-            let bgB = (1.0'f32 - o) * float32(bgRgb.blue)
+        if b != 0.0'f32:
+          let shift = b * 255.0'f32
+          runFx(fxId(actBrightness, frame, f0 = shift)):
             let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
             let toRgb = fxGraph.add("format", "pix_fmts=rgb24")
-            let lut = fxGraph.add("lutrgb",
-              &"r=val*{o}+{bgR}:g=val*{o}+{bgG}:b=val*{o}+{bgB}")
-            let toOrig = fxGraph.add("format",
-                &"pix_fmts={$AVPixelFormat(frame.format)}")
+            let expr = brightnessLutExpr(b)
+            let lut = fxGraph.add("lutrgb", &"r={expr}:g={expr}:b={expr}")
+            let toOrig = fxGraph.add("format", &"pix_fmts={$AVPixelFormat(frame.format)}")
             let bufferSink = fxGraph.add("buffersink")
             fxGraph.linkNodes(bufferSrc, toRgb, lut, toOrig, bufferSink).configure()
+      of actLuv:
+        if not (effect.brighthue == luvBrighthueId and
+            effect.contrast == luvContrastId and
+            effect.saturation == luvSaturationId):
+          let b = effect.brighthue
+          let c = effect.contrast
+          let s = effect.saturation
+          runFx(fxId(actLuv, frame, f0 = b, f1 = c, f2 = s)):
+            let expr = luvLutExprs(b, c, s)
+            let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
+            let toYuv = fxGraph.add("format", "pix_fmts=yuv444p")
+            let lut = fxGraph.add("lutyuv", &"y={expr.y}:u={expr.u}:v={expr.v}")
+            let toOrig = fxGraph.add("format", &"pix_fmts={$AVPixelFormat(frame.format)}")
+            let bufferSink = fxGraph.add("buffersink")
+            fxGraph.linkNodes(bufferSrc, toYuv, lut, toOrig, bufferSink).configure()
+      of actOpacity:
+        let o = sample(effect, effect.kf, effect.kt)
+        if o < 1.0'f32:
+          if isOverlay:
+            runFx(fxId(actOpacity, frame, overlay = true, f0 = o)):
+              let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
+              let toRgba = fxGraph.add("format", "pix_fmts=rgba")
+              let lut = fxGraph.add("lutrgb", &"a=val*{o}")
+              let bufferSink = fxGraph.add("buffersink")
+              fxGraph.linkNodes(bufferSrc, toRgba, lut, bufferSink).configure()
+          else:
+            runFx(fxId(actOpacity, frame, f0 = o)):
+              let bgR = (1.0'f32 - o) * float32(bgRgb.red)
+              let bgG = (1.0'f32 - o) * float32(bgRgb.green)
+              let bgB = (1.0'f32 - o) * float32(bgRgb.blue)
+              let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
+              let toRgb = fxGraph.add("format", "pix_fmts=rgb24")
+              let lut = fxGraph.add("lutrgb",
+                &"r=val*{o}+{bgR}:g=val*{o}+{bgG}:b=val*{o}+{bgB}")
+              let toOrig = fxGraph.add("format",
+                  &"pix_fmts={$AVPixelFormat(frame.format)}")
+              let bufferSink = fxGraph.add("buffersink")
+              fxGraph.linkNodes(bufferSrc, toRgb, lut, toOrig, bufferSink).configure()
       of actLens:
         let k1 = effect.k1
         let k2 = effect.k2
-        if k1 == 0.0'f32 and k2 == 0.0'f32:
-          continue
-        runFx(fxId(actLens, frame, f0 = k1, f1 = k2)):
-          let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
-          let filt = fxGraph.add("lenscorrection", &"k1={k1}:k2={k2}:fc={bg}")
-          let bufferSink = fxGraph.add("buffersink")
-          fxGraph.linkNodes(bufferSrc, filt, bufferSink).configure()
+        if not (k1 == 0.0'f32 and k2 == 0.0'f32):
+          runFx(fxId(actLens, frame, f0 = k1, f1 = k2)):
+            let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
+            let filt = fxGraph.add("lenscorrection", &"k1={k1}:k2={k2}:fc={bg}")
+            let bufferSink = fxGraph.add("buffersink")
+            fxGraph.linkNodes(bufferSrc, filt, bufferSink).configure()
       of actDrawbox:
         if effect.dbColor.yuv and AVPixelFormat(frame.format) in
             [AV_PIX_FMT_YUV420P, AV_PIX_FMT_YUVJ420P]:
           if av_frame_make_writable(frame) < 0:
             error "Can't make frame writable"
           fillBox(frame, effect.dbX, effect.dbY, effect.dbW, effect.dbH, effect.dbColor)
-          continue
-        runFx(fxId(actDrawbox, frame, i0 = effect.dbX, i1 = effect.dbY,
-            i2 = effect.dbW, i3 = effect.dbH, col = packRGB(effect.dbColor))):
-          let col = effect.dbColor.toRgb(frame.colorspace.int,
-            frame.color_range.int == 2).toString
-          let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
-          let filt = fxGraph.add("drawbox",
-            # replace=1: on a generator/keyed layer the canvas alpha is 0, and
-            # compositing an opaque box over it would leave it invisible.
-            &"x={effect.dbX}:y={effect.dbY}:w={effect.dbW}:h={effect.dbH}" &
-              &":color={col}:t=fill:replace=1")
-          let bufferSink = fxGraph.add("buffersink")
-          fxGraph.linkNodes(bufferSrc, filt, bufferSink).configure()
+        else:
+          runFx(fxId(actDrawbox, frame, i0 = effect.dbX, i1 = effect.dbY,
+              i2 = effect.dbW, i3 = effect.dbH, col = packRGB(effect.dbColor))):
+            let col = effect.dbColor.toRgb(frame.colorspace.int,
+              frame.color_range.int == 2).toString
+            let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
+            let filt = fxGraph.add("drawbox",
+              # replace=1: on a generator/keyed layer the canvas alpha is 0, and
+              # compositing an opaque box over it would leave it invisible.
+              &"x={effect.dbX}:y={effect.dbY}:w={effect.dbW}:h={effect.dbH}" &
+                &":color={col}:t=fill:replace=1")
+            let bufferSink = fxGraph.add("buffersink")
+            fxGraph.linkNodes(bufferSrc, filt, bufferSink).configure()
       of actColorKey, actChromaKey:
         if not isOverlay:
           # Base layer: no lower track to reveal, so replace the keyed color with
           # the timeline background instead of making it transparent.
           frame = keyOverBg(frame, effect)
-          continue
-        runFx(fxId(effect.kind, frame, f0 = effect.similar, f1 = effect.blend,
-            col = packRGB(effect.color))):
-          let col = keyColor(effect, frame)
-          var nodes = @[fxGraph.add("buffer", bufArgsOf(frame))]
-          if effect.kind == actChromaKey:
-            # chromakey keys in YUV-with-alpha; convert in, then back to rgba so
-            # the composited overlay keeps its alpha channel.
-            nodes.add fxGraph.add("format", "pix_fmts=yuva420p")
-            nodes.add fxGraph.add("chromakey", &"{col}:{effect.similar}:{effect.blend}")
-            nodes.add fxGraph.add("format", "pix_fmts=rgba")
-          else:
-            nodes.add fxGraph.add("colorkey", &"{col}:{effect.similar}:{effect.blend}")
-          nodes.add fxGraph.add("buffersink")
-          fxGraph.linkNodes(nodes).configure()
+        else:
+          runFx(fxId(effect.kind, frame, f0 = effect.similar, f1 = effect.blend,
+              col = packRGB(effect.color))):
+            let col = keyColor(effect, frame)
+            var nodes = @[fxGraph.add("buffer", bufArgsOf(frame))]
+            if effect.kind == actChromaKey:
+              # chromakey keys in YUV-with-alpha; convert in, then back to rgba so
+              # the composited overlay keeps its alpha channel.
+              nodes.add fxGraph.add("format", "pix_fmts=yuva420p")
+              nodes.add fxGraph.add("chromakey", &"{col}:{effect.similar}:{effect.blend}")
+              nodes.add fxGraph.add("format", "pix_fmts=rgba")
+            else:
+              nodes.add fxGraph.add("colorkey", &"{col}:{effect.similar}:{effect.blend}")
+            nodes.add fxGraph.add("buffersink")
+            fxGraph.linkNodes(nodes).configure()
       of actChoke:
         # Choke (shrink) the alpha matte a key produced, to cut off the spill
         # fringe. Only overlay layers carry alpha; the base track keys over bg
         # (no matte), so there is nothing to choke there.
-        if not isOverlay or not hasAlpha(AVPixelFormat(frame.format)):
-          continue
-        let n = max(1, int(effect.chokeN))
-        runFx(fxId(actChoke, frame, i0 = n.int32)):
-          var nodes = @[fxGraph.add("buffer", bufArgsOf(frame))]
-          # Erode only the alpha plane: in gbrap the color planes are 0=G, 1=B,
-          # 2=R, so threshold0..2=0 freezes them and only plane 3 (alpha) erodes.
-          # Each pass pulls the matte edge inward by 1px.
-          nodes.add fxGraph.add("format", "pix_fmts=gbrap")
-          for _ in 0 ..< n:
-            nodes.add fxGraph.add("erosion", "threshold0=0:threshold1=0:threshold2=0")
-          nodes.add fxGraph.add("format", &"pix_fmts={$AVPixelFormat(frame.format)}")
-          nodes.add fxGraph.add("buffersink")
-          fxGraph.linkNodes(nodes).configure()
+        if isOverlay and hasAlpha(AVPixelFormat(frame.format)):
+          let n = max(1, int(effect.chokeN))
+          runFx(fxId(actChoke, frame, i0 = n.int32)):
+            var nodes = @[fxGraph.add("buffer", bufArgsOf(frame))]
+            # Erode only the alpha plane: in gbrap the color planes are 0=G, 1=B,
+            # 2=R, so threshold0..2=0 freezes them and only plane 3 (alpha) erodes.
+            # Each pass pulls the matte edge inward by 1px.
+            nodes.add fxGraph.add("format", "pix_fmts=gbrap")
+            for _ in 0 ..< n:
+              nodes.add fxGraph.add("erosion", "threshold0=0:threshold1=0:threshold2=0")
+            nodes.add fxGraph.add("format", &"pix_fmts={$AVPixelFormat(frame.format)}")
+            nodes.add fxGraph.add("buffersink")
+            fxGraph.linkNodes(nodes).configure()
       of actAberration:
         # Fake chromatic aberration: slide each color channel by its own offset,
         # so the gaps show up as colored fringing. Via rgba so an overlay layer's
@@ -1640,7 +1773,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
           fxGraph.linkNodes(bufferSrc, toRgba, shift, toOrig, bufferSink).configure()
       of actMask, actMaskPoly:
         # Shape the alpha from a cached matte via alphamerge (cheap per frame).
-        let matte = cachedMatte(maskMatte, maskMatteKey, frame, effect)
+        let matte = cachedMatte(frame, effect)
         frame = alphamergeOnto(frame, matte)
         if not isOverlay:
           # Base layer: nothing below to reveal, so flatten the masked-out area
@@ -1651,19 +1784,18 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
         # block larger than the plane; 1x1 blocks are a no-op.
         let w = min(int(round(sample(effect, effect.pixWKf, effect.pixWKt))), frame.width)
         let h = min(int(round(sample(effect, effect.pixHKf, effect.pixHKt))), frame.height)
-        if w <= 1 and h <= 1:
-          continue
-        runFx(fxId(actPixelate, frame, i0 = w.int32, i1 = h.int32)):
-          let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
-          let filt = fxGraph.add("pixelize", &"width={w}:height={h}")
-          let bufferSink = fxGraph.add("buffersink")
-          fxGraph.linkNodes(bufferSrc, filt, bufferSink).configure()
+        if w > 1 or h > 1:
+          runFx(fxId(actPixelate, frame, i0 = w.int32, i1 = h.int32)):
+            let bufferSrc = fxGraph.add("buffer", bufArgsOf(frame))
+            let filt = fxGraph.add("pixelize", &"width={w}:height={h}")
+            let bufferSink = fxGraph.add("buffersink")
+            fxGraph.linkNodes(bufferSrc, filt, bufferSink).configure()
       of actConfetti:
         # In the layer's own format so an overlay's alpha survives; fillRect only
         # writes yuv420p and rgba, so convert anything else first.
         let want = (if hasAlpha(AVPixelFormat(frame.format)): AV_PIX_FMT_RGBA
                     else: AV_PIX_FMT_YUV420P)
-        let conv = frame.reformat(want)
+        let conv = frame.reformat(want, ctx = lazyCtx(fxConvCtx))
         if conv != frame:
           av_frame_free(addr frame)
           frame = conv
@@ -1680,7 +1812,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
         let fmt = AVPixelFormat(frame.format)
         let want = (if canBurn(fmt): fmt elif hasAlpha(fmt): AV_PIX_FMT_RGBA
                     else: AV_PIX_FMT_YUV420P)
-        let conv = frame.reformat(want)
+        let conv = frame.reformat(want, ctx = lazyCtx(fxConvCtx))
         if conv != frame:
           av_frame_free(addr frame)
           frame = conv
@@ -1703,15 +1835,15 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     ## not yet used this timeline frame. When all are, opens another.
     var bestCost = high(int)
     for d in ss.decoders:
-      if d.usedAt == frameNo: continue
-      let pos = d.loopBase + d.frameIndex
-      let cost =
-        if d.held != nil and obj.index >= d.lastReqIndex and obj.index <= pos: 0
-        elif obj.index >= pos: obj.index - pos
-        else: high(int) div 2 # behind it: a backward seek
-      if cost < bestCost:
-        bestCost = cost
-        result = d
+      if d.usedAt != frameNo:
+        let pos = d.loopBase + d.frameIndex
+        let cost =
+          if d.held != nil and obj.index >= d.lastReqIndex and obj.index <= pos: 0
+          elif obj.index >= pos: obj.index - pos
+          else: high(int) div 2 # behind it: a backward seek
+        if cost < bestCost:
+          bestCost = cost
+          result = d
     if result == nil:
       if ss.decoders.len < maxDecoders:
         let cn = (try: av.open(src[]) except IOError as e: error e.msg)
@@ -1724,10 +1856,10 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
         result = ss.decoders[0]
     result.usedAt = frameNo
 
-  proc decodeClipFrame(obj: VideoFrame): (ptr AVFrame, bool) =
-    ## Decode one clip's frame at its native resolution (after any static
-    ## rotation), maintaining per-source seek state. Still images decode once
-    ## and return clones. Caller owns the returned frame.
+  proc decodeRawFrame(obj: VideoFrame): (ptr AVFrame, bool) =
+    ## Decode one clip's frame at its native resolution, maintaining per-source
+    ## seek state. Still images decode once and return clones. Caller owns the
+    ## returned frame.
     if obj.gen: # generator overlay: a clear canvas for its action to paint
       return (makeClear(tl.res[0].cint, tl.res[1].cint), true)
     if obj.src == nil: # synthesized background base (audio-only `add`)
@@ -1775,11 +1907,13 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
       return (av_frame_clone(st.held), true)
 
     var frame = av_frame_clone(nullFrame)
-    var myStream: ptr AVStream = st.cn.video[0]
+    let myStream: ptr AVStream = st.cn.video[0]
     var frameIndex = st.frameIndex
     var seekThreshold = st.seekThreshold
     var seekFrame = st.seekFrame
     var hasSeekFrame = st.hasSeekFrame
+    var seekWant = -1 # a seek must land at or before this frame
+    var seekMargin = 0
     if frameIndex > target:
       # Seek to the largest observed keyframe <= target. A backward seek only
       # ever targets a frame we have already decoded past, so every keyframe up
@@ -1787,20 +1921,35 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
       # sparsely-cued containers can report just a single keyframe).
       # observedKeyframes is kept strictly ascending, so upperBound-1 is the
       # floor; frame 0 is always a valid seek point.
-      let idx = upperBound(ss.observedKeyframes, target) - 1
+      # bwdif needs the frame before the target, so for an interlaced source
+      # land on a keyframe before that one too.
+      let want = if st.interlaced: max(0, target - 1) else: target
+      let idx = upperBound(ss.observedKeyframes, want) - 1
       let seekTarget = if idx >= 0: ss.observedKeyframes[idx] else: 0
       if seekTarget < 0 or seekTarget > target:
         let indexInfo = if ss.hasKfIndex: &"{ss.kfFrames.len} indexed" else: "no index"
-        error &"Cannot seek backward: no suitable keyframe found (frameIndex: {frameIndex}, target: {target}, seekTarget: {seekTarget}, {indexInfo})"
+        error &"Cannot seek backward: no suitable keyframe found " &
+          &"(frameIndex: {frameIndex}, target: {target}, seekTarget: {seekTarget}, {indexInfo})"
       debug &"Seek backward: from {frameIndex} to keyframe {seekTarget} (need frame {target})"
       st.cn.seek(
-        videoFrameToTimestamp(seekTarget, ss.frameRate, myStream.time_base),
-        stream = myStream)
+        videoFrameToTimestamp(seekTarget, ss.frameRate, myStream.time_base) +
+        st.cn.startPts(myStream), stream = myStream)
       avcodec_flush_buffers(st.decoder)
+      st.resetDeint()
       st.lastSeekTarget = seekTarget
+      # The threshold guards the frames past an earlier seek-ahead; behind
+      # them now, a later far request would decode all the way up to it.
+      seekThreshold = min(seekThreshold, seekTarget)
+      seekWant = want
       frameIndex = min(seekTarget, target - 1)
 
     var didDecode = false
+    # The clip going out of a transition can run past its file's last frame,
+    # as at a cut between two whole files. Premiere repeats that frame when a
+    # cut has no handle media, so hold it rather than drop to the background.
+    let holdPastEnd = obj.win >= 0 and not obj.incoming
+    var lastGood: ptr AVFrame = nil
+    var fromHeld = false
     while frameIndex < target:
       if target - frameIndex > ss.kfInterval and frameIndex > seekThreshold:
         if st.lastSeekTarget != target:
@@ -1809,72 +1958,84 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
           hasSeekFrame = true
           debug &"Seek: {frameIndex} -> {target}"
           st.cn.seek(
-            videoFrameToTimestamp(target, ss.frameRate, myStream.time_base),
-            stream = myStream)
+            videoFrameToTimestamp(
+              if st.interlaced: max(0, target - 1) else: target,
+              ss.frameRate, myStream.time_base) +
+            st.cn.startPts(myStream), stream = myStream)
           avcodec_flush_buffers(st.decoder)
+          st.resetDeint()
           st.lastSeekTarget = target
+          seekWant = if st.interlaced: max(0, target - 1) else: target
+          seekMargin = 0
 
-      let decoder: ptr AVCodecContext = st.decoder
-      var foundFrame = false
-      for decodedFrame in st.cn.flushDecode(
-          myStream.index.cint, decoder, frame):
-        frame = decodedFrame
-        frameIndex = int(round(
-          decodedFrame.time(myStream.time_base) * ss.frameRate.float))
-        if decodedFrame.pict_type == AV_PICTURE_TYPE_I and
+      let foundFrame = st.nextFrame(myStream, frame)
+      let index =
+        if not foundFrame: -1
+        else: int(round((frame.time(myStream.time_base) -
+          float(st.cn.startPts(myStream) * myStream.time_base)) *
+          ss.frameRate.float))
+      if seekWant >= 0 and (not foundFrame or index > seekWant) and
+          seekWant >= seekMargin:
+        # MPEG-TS seeks by estimate and can land past the wanted frame, or
+        # past the last keyframe, which would lose the frames between, so
+        # back off further, doubling, until it doesn't. Even a seek to its
+        # start time can skip the first keyframe; one before it can't.
+        seekMargin = (if seekMargin == 0: max(ss.kfInterval, 1) else: seekMargin * 2)
+        let at = seekWant - seekMargin
+        st.cn.seek(videoFrameToTimestamp(at, ss.frameRate, myStream.time_base) +
+          st.cn.startPts(myStream), stream = myStream)
+        avcodec_flush_buffers(st.decoder)
+        st.resetDeint()
+        frameIndex = max(at, 0) - 1
+        continue
+      seekWant = -1
+      if foundFrame:
+        frameIndex = index
+        if frame.pict_type == AV_PICTURE_TYPE_I and
             frameIndex > ss.observedKeyframes[^1]:
           ss.observedKeyframes.add frameIndex
-        foundFrame = true
+
+      if foundFrame and holdPastEnd:
+        if lastGood != nil: av_frame_free(addr lastGood)
+        lastGood = av_frame_clone(frame)
+
+      if foundFrame:
+        didDecode = true
+
+        if hasSeekFrame:
+          let framesAvoided = frameIndex - seekFrame
+          debug &"Seek landed at frame {frameIndex}, avoided decoding {framesAvoided} frames"
+          framesSaved += framesAvoided
+          hasSeekFrame = false
+      elif looping and frameIndex >= 0:
+        loopBase += frameIndex + 1
+        target = obj.index - loopBase
+        st.cn.seek(0, stream = myStream)
+        avcodec_flush_buffers(st.decoder)
+        st.resetDeint()
+        st.lastSeekTarget = -1
+        frameIndex = -1
+      elif holdPastEnd and (lastGood != nil or st.held != nil):
+        av_frame_free(addr frame)
+        if lastGood != nil:
+          frame = lastGood
+          lastGood = nil
+          didDecode = true
+        else:
+          frame = av_frame_clone(st.held)
+          fromHeld = true
         break
-
-      if not foundFrame:
-        if looping and frameIndex >= 0:
-          loopBase += frameIndex + 1
-          target = obj.index - loopBase
-          st.cn.seek(0, stream = myStream)
-          avcodec_flush_buffers(st.decoder)
-          st.lastSeekTarget = -1
-          frameIndex = -1
-          continue
-
+      else:
         didDecode = false
         av_frame_free(addr frame)
         frame = av_frame_clone(nullFrame)
         break
 
-      didDecode = true
-
-      if hasSeekFrame:
-        let framesAvoided = frameIndex - seekFrame
-        debug &"Seek landed at frame {frameIndex}, avoided decoding {framesAvoided} frames"
-        framesSaved += framesAvoided
-        hasSeekFrame = false
-
     if didDecode:
-      # Cache the raw frame (before per-clip static rotation) so another layer
-      # sharing this (src, index) reuses it this timeline frame.
+      # Another layer sharing this (src, index) reuses it this timeline frame.
       decodedCache[cacheKey] = av_frame_clone(frame)
 
-      var rotStatic = 0.0'f32
-      for effect in obj.effects:
-        if effect.kind == actRotate:
-          rotStatic = rotDeg(effect.rStart)
-          break
-      if rotStatic != 0.0'f32:
-        let rad = rotStatic * 3.14159265358979'f32 / 180.0'f32
-        let rk = fxId(actRotate, frame, f0 = rad)
-        if rotKey != rk:
-          if rotGraph != nil: rotGraph.cleanup()
-          rotGraph = newGraph()
-          let bsrc = rotGraph.add("buffer", bufArgsOf(frame))
-          let filt = rotGraph.add("rotate", &"a={rad}:ow=rotw({rad}):oh=roth({rad}):c={bg}")
-          let bsink = rotGraph.add("buffersink")
-          rotGraph.linkNodes(bsrc, filt, bsink).configure()
-          rotKey = rk
-        rotGraph.push(frame)
-        av_frame_free(addr frame)
-        frame = rotGraph.pull()
-
+    if lastGood != nil: av_frame_free(addr lastGood)
     st.frameIndex = frameIndex
     st.seekThreshold = seekThreshold
     st.seekFrame = seekFrame
@@ -1882,14 +2043,33 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     st.loopBase = loopBase
     st.lastReqIndex = obj.index
     if didDecode:
-      # Hold the final (post-rotation) frame so a later monotonic-forward request
+      # Hold the frame so a later monotonic-forward request
       # that the overshooting decoder has already passed can reuse it (see the
       # reuse check at the top) instead of seeking backward.
       if st.held != nil:
         var old = st.held
         av_frame_free(addr old)
       st.held = av_frame_clone(frame)
-    return (frame, didDecode)
+    return (frame, didDecode or fromHeld)
+
+  proc decodeClipFrame(obj: VideoFrame): (ptr AVFrame, bool) =
+    ## `decodeRawFrame`, after the clip's static rotation. The frames it keeps
+    ## (still, held, shared) stay unrotated, since layers of one source can
+    ## each have their own angle.
+    result = decodeRawFrame(obj)
+    if not result[1] or obj.gen or obj.src == nil: return
+    let deg = staticRotDeg(obj.effects)
+    if deg == 0.0'f32: return
+    let rad = deg * 3.14159265358979'f32 / 180.0'f32
+    var frame = result[0]
+    withFxGraph(fxId(actRotate, frame, f0 = rad)):
+      let bsrc = fxGraph.add("buffer", bufArgsOf(frame))
+      let filt = fxGraph.add("rotate", &"a={rad}:ow=rotw({rad}):oh=roth({rad}):c={bg}")
+      let bsink = fxGraph.add("buffersink")
+      fxGraph.linkNodes(bsrc, filt, bsink).configure()
+    fxGraph.push(frame)
+    av_frame_free(addr frame)
+    result[0] = fxGraph.pull()
 
   # Output colorspace/range for overlays, from the encoder (stable). Declaring
   # these on the base buffer keeps the composite yuv420p (not gbrp) and makes the
@@ -1913,12 +2093,8 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     dst.pts = src.pts
     dst.time_base = src.time_base
     if av_frame_get_buffer(dst, 32) < 0: error "subpixelShift: bad buffer"
-    let sStride = src.linesize[0].int
-    let dStride = dst.linesize[0].int
-    let sBase = cast[int](src.data[0])
-    let dBase = cast[int](dst.data[0])
     for y in 0 ..< h:
-      let dRow = cast[ptr UncheckedArray[uint8]](dBase + y * dStride)
+      let dRow = dst.planeRow(0, y)
       let syf = y.float32 - dy
       let y0 = floor(syf).int
       let wy = syf - y0.float32
@@ -1930,8 +2106,7 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
           template px(xx, yy: int): float32 =
             if xx < 0 or xx >= w or yy < 0 or yy >= h: 0.0'f32
             else:
-              cast[ptr UncheckedArray[uint8]](
-                sBase + yy * sStride)[xx * 4 + c].float32
+              src.planeRow(0, yy)[xx * 4 + c].float32
           let t = px(x0, y0) * (1 - wx) + px(x0 + 1, y0) * wx
           let b = px(x0, y0 + 1) * (1 - wx) + px(x0 + 1, y0 + 1) * wx
           dRow[x * 4 + c] = uint8(clamp(t * (1 - wy) + b * wy + 0.5'f32, 0, 255))
@@ -1982,7 +2157,8 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     else:
       # Sub-pixel placement: scale to rgba up front (so alpha survives), nudge it by
       # the fractional remainder, then overlay the prepared frame at the whole pixel.
-      let scaled = top.reformat(AV_PIX_FMT_RGBA, nw.cint, nh.cint)
+      let scaled = top.reformat(AV_PIX_FMT_RGBA, nw.cint, nh.cint,
+        lazyCtx(overlayCtx))
       let shifted = subpixelShift(scaled, fx, fy)
       shifted.pts = 0
       let b1 = g.add("buffer", bufArgsOf(shifted))
@@ -2019,6 +2195,12 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     result = g.pull()
     g.cleanup()
 
+  proc scaleProxyFrame(f: ptr AVFrame): ptr AVFrame =
+    if scaleCtx == nil or f == nil or
+        (f.width == targetWidth and f.height == targetHeight):
+      return f
+    f.reformat(AVPixelFormat(f.format), targetWidth, targetHeight, scaleCtx)
+
   proc finalizeFrame(f: ptr AVFrame; index: int64): ptr AVFrame =
     var frame = f
     if frame != nil and (frame.width <= 0 or frame.height <= 0):
@@ -2029,6 +2211,12 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
         else: av_frame_clone(nullFrame)
       if frame == nil:
         error &"Failed to create fallback frame at {index}tb"
+      let scaled = scaleProxyFrame(frame)
+      if scaled != frame:
+        av_frame_free(addr frame)
+        frame = scaled
+    if args.videoHook != nil:
+      frame = args.videoHook(frame, args.videoHookData)
     let reformatted = frame.reformat(pix_fmt, ctx = reformatCtx)
     if reformatted != nil and reformatted != frame:
       av_frame_free(addr frame)
@@ -2038,18 +2226,15 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     frame.duration = 1
     result = frame
 
-  proc scaleProxyFrame(f: ptr AVFrame): ptr AVFrame =
-    if scaleCtx == nil or f == nil or
-        (f.width == targetWidth and f.height == targetHeight):
-      return f
-    f.reformat(AVPixelFormat(f.format), targetWidth, targetHeight, scaleCtx)
-
   proc baseFrame(o: VideoFrame): ptr AVFrame =
     ## The bottom layer's picture: fit to the canvas over the background.
-    var (acc, didDecode) = decodeClipFrame(o)
-    if didDecode and (acc.width.int32, acc.height.int32) != tl.res:
+    # Canvas-sized even with no frame decoded: the stand-in nullFrame is
+    # proxy-sized, and transitions blend it with canvas-sized frames.
+    var (acc, _) = decodeClipFrame(o)
+    if acc != nil and acc.width > 0 and acc.height > 0 and
+        (acc.width.int32, acc.height.int32) != tl.res:
       let oldAcc = acc
-      acc = scaleWithPad(acc, tl.res[0], tl.res[1], tl.bg, solidTag)
+      acc = scaleWithPad(acc, tl.res[0], tl.res[1], tl.bg, solidTag, padCtx)
       av_frame_free(addr oldAcc)
     if acc != nil and acc.width > 0 and acc.height > 0:
       acc = applyEffects(acc, o.effects, o.local, o.dur, src = o.src,
@@ -2093,10 +2278,17 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
     result = overlayFrame(acc, top, ox, oy, oscale)
     av_frame_free(addr top)
 
+  func placed(o: VideoFrame): bool =
+    ## A clip with a `pos` goes where it says even with nothing under it,
+    ## over the background, rather than filling the canvas as a base.
+    not o.fit
+
   # Each layer's clips by start, and those started but not yet ended, so a
   # frame looks only at the clips under it instead of every clip in the layer.
   var byStart = newSeq[seq[int]](tl.v.len)
-  for li, layer in tl.v:
+  for li in 0 ..< tl.v.len:
+    # The sort's closure would copy the whole layer to capture it.
+    let layer {.cursor.} = tl.v[li]
     for ci in 0 ..< layer.len: byStart[li].add ci
     byStart[li].sort(proc(a, b: int): int = cmp(layer[a].start, layer[b].start))
   var nextStart = newSeq[int](tl.v.len)
@@ -2115,6 +2307,8 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
         var df = f
         av_frame_free(addr df)
       decodedCache.clear()
+      dropIdleFxGraphs()
+      dropIdleMattes()
 
       for layerIdx in 0 ..< tl.v.len:
         # An alias: a loop variable here would copy the layer every frame, as
@@ -2196,9 +2390,10 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
             let fps = (if rate.isValid: rate.float / tl.tb.float else: 1.0)
             let last = int(ceil(float(obj.offset + obj.dur) * speed * fps - 1e-3)) - 1
             i = min(i, max(last, 0))
-          # nil src: the `-bg` canvas on the base track, a generator above it.
+          # nil src: the `-bg` canvas on the base track, a generator above it
+          # or where a `pos` places it.
           objList.add VideoFrame(index: i, src: obj.src, effects: effectGroup,
-            gen: obj.src == nil and layerIdx > 0,
+            gen: obj.src == nil and (layerIdx > 0 or hasPos),
             local: int(index - obj.start), dur: int(obj.dur),
             srcSecs: timelinePos * speed / tl.tb.float,
             x: ox, y: oy, scale: oscale, fit: not hasPos, layer: layerIdx)
@@ -2223,61 +2418,64 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
       var inWindow = false
       for o in objList:
         if o.win >= 0: inWindow = true
-      if objList.len > 1 or inWindow:
+      if objList.len > 1 or inWindow or (objList.len == 1 and placed(objList[0])):
         av_frame_free(addr frame)
         var acc: ptr AVFrame = nil
         var k = 0
         while k < objList.len:
           let o = objList[k]
           if o.win < 0:
-            if acc == nil:
+            if acc == nil and not placed(o):
               acc = baseFrame(o)
             else:
+              if acc == nil:
+                acc = makeSolid(tl.res[0], tl.res[1], tl.bg, solidTag)
               let newAcc = overlayObj(acc, o)
               if newAcc != nil:
                 av_frame_free(addr acc)
                 acc = newAcc
             inc k
-            continue
-
-          # A transition: the picture with the clip going out, blended into
-          # the one with the clip coming in, both over what's below.
-          var j = k
-          while j < objList.len and objList[j].layer == o.layer and
-              objList[j].win == o.win:
-            inc j
-          let isBase = acc == nil
-          let below =
-            if isBase: makeSolid(tl.res[0], tl.res[1], tl.bg, solidTag) else: acc
-          var fromF, toF: ptr AVFrame = nil
-          for m in k ..< j:
-            var f =
-              if isBase: baseFrame(objList[m])
-              else: overlayObj(below, objList[m])
-            if f == nil: f = av_frame_clone(below)
-            if objList[m].incoming:
-              if toF != nil: av_frame_free(addr toF)
-              toF = f
-            else:
-              if fromF != nil: av_frame_free(addr fromF)
-              fromF = f
-          if fromF == nil: fromF = av_frame_clone(below)
-          if toF == nil: toF = av_frame_clone(below)
-          let w = tl.windows[o.layer][o.win]
-          let local = index - w.start
-          # As Premiere: the first frame is all the outgoing picture.
-          let p = float32(local.float / w.dur.float)
-          let seed = uint32(w.start and 0xffffffff) xor (uint32(o.layer) * 2654435761'u32)
-          let dip: tuple[r, g, b: float32] = (tl.bg.red.float32, tl.bg.green.float32,
-            tl.bg.blue.float32)
-          let img = render(w.kind, fromF.toImg, toF.toImg, below.toImg, p,
-            local.int, w.dur.int, seed, dip)
-          acc = img.fromImg(fromF)
-          av_frame_free(addr fromF)
-          av_frame_free(addr toF)
-          var b = below
-          av_frame_free(addr b)
-          k = j
+          else:
+            # A transition: the picture with the clip going out, blended into
+            # the one with the clip coming in, both over what's below.
+            var j = k
+            while j < objList.len and objList[j].layer == o.layer and
+                objList[j].win == o.win:
+              inc j
+            let isBase = acc == nil
+            let below =
+              if isBase: makeSolid(tl.res[0], tl.res[1], tl.bg, solidTag) else: acc
+            var fromF, toF: ptr AVFrame = nil
+            for m in k ..< j:
+              var f =
+                if isBase and not placed(objList[m]): baseFrame(objList[m])
+                else: overlayObj(below, objList[m])
+              if f == nil: f = av_frame_clone(below)
+              if objList[m].incoming:
+                if toF != nil: av_frame_free(addr toF)
+                toF = f
+              else:
+                if fromF != nil: av_frame_free(addr fromF)
+                fromF = f
+            if fromF == nil: fromF = av_frame_clone(below)
+            if toF == nil: toF = av_frame_clone(below)
+            let w = tl.windows[o.layer][o.win]
+            let local = index - w.start
+            # As Premiere: the first frame is all the outgoing picture.
+            let p = float32(local.float / w.dur.float)
+            let seed = uint32(w.start and 0xffffffff) xor (uint32(o.layer) * 2654435761'u32)
+            let dip: tuple[r, g, b: float32] = (bgRgb.red.float32, bgRgb.green.float32,
+              bgRgb.blue.float32)
+            let toRgb = lazyCtx(toRgbCtx)
+            let img = render(w.kind, fromF.toImg(toRgb), toF.toImg(toRgb),
+              below.toImg(toRgb), p, local.int, w.dur.int, seed, dip, w.easeIn,
+              w.easeOut)
+            acc = img.fromImg(fromF, lazyCtx(fromRgbCtx))
+            av_frame_free(addr fromF)
+            av_frame_free(addr toF)
+            var b = below
+            av_frame_free(addr b)
+            k = j
 
         let scaledAcc = scaleProxyFrame(acc)
         if scaledAcc != acc:
@@ -2287,91 +2485,100 @@ proc makeNewVideoFrames*(output: var OutputContainer, tl: v3, args: mainArgs,
         frame = finalizeFrame(acc, index)
         av_frame_free(addr lastProcessedFrame)
         lastProcessedFrame = av_frame_clone(frame)
-        lastFrameIndex = -1 # compositing bypasses the single-layer reuse cache
-        yield (frame, index)
-        continue
-
-      if not isLinear:
-        # When there can be valid gaps in the timeline and no objects for this frame.
-        av_frame_free(addr frame)
-        frame = av_frame_clone(nullFrame)
+        lastDecoded[1] = -1 # compositing bypasses the single-layer reuse cache
       else:
-        # Always start with a fresh frame to avoid reusing encoder-unref'd frames
-        av_frame_free(addr frame)
-        if pix_fmt == AV_PIX_FMT_RGB8 and lastProcessedFrame != nil:
-          frame = av_frame_clone(lastProcessedFrame)
-        else:
+        if not isLinear:
+          # When there can be valid gaps in the timeline and no objects for this frame.
+          av_frame_free(addr frame)
           frame = av_frame_clone(nullFrame)
-
-      for obj in objList:
-        # Reuse the decoded frame from the previous timeline iteration when
-        # this frame maps to the same source frame.
-        if obj.index == lastFrameIndex and lastProcessedFrame != nil:
-          av_frame_free(addr frame)
-          frame = av_frame_clone(lastProcessedFrame)
-          continue
-
-        var (decoded, didDecode) = decodeClipFrame(obj)
-        if didDecode:
-          av_frame_free(addr frame)
-          frame = decoded
-          # decodeClipFrame returns native resolution; scale the final frame to
-          # the canvas (intermediate seek frames never reach here, so the resize
-          # costs one sws_scale rather than one per decoded frame).
-          if (frame.width.int32, frame.height.int32) != tl.res:
-            let oldFrame = frame
-            frame = scaleWithPad(frame, tl.res[0], tl.res[1], tl.bg, solidTag)
-            av_frame_free(addr oldFrame)
         else:
-          # No new frame decoded: keep the pre-initialized `frame` (nullFrame, or
-          # the last frame for RGB8 palette persistence) and drop the fallback.
-          av_frame_free(addr decoded)
+          # Always start with a fresh frame to avoid reusing encoder-unref'd frames
+          av_frame_free(addr frame)
+          if pix_fmt == AV_PIX_FMT_RGB8 and lastProcessedFrame != nil:
+            frame = av_frame_clone(lastProcessedFrame)
+          else:
+            frame = av_frame_clone(nullFrame)
 
-      let scaledFrame = scaleProxyFrame(frame)
-      if scaledFrame != frame:
-        av_frame_free(addr frame)
-        frame = scaledFrame
+        for obj in objList:
+          # Reuse the decoded frame from the previous timeline iteration when
+          # this frame maps to the same source frame.
+          if (obj.src, obj.index, staticRotDeg(obj.effects)) == lastDecoded and
+              lastProcessedFrame != nil:
+            av_frame_free(addr frame)
+            frame = av_frame_clone(lastProcessedFrame)
+            # The rotated pixels are reused without running the rotation
+            # graph, which the next new source frame needs again, so count
+            # it as used by this frame.
+            for e in fxGraphs.mitems:
+              if e.key.kind == actRotate:
+                e.usedAt = frameNo
+          else:
+            var (decoded, didDecode) = decodeClipFrame(obj)
+            if didDecode:
+              av_frame_free(addr frame)
+              frame = decoded
+              # decodeClipFrame returns native resolution; scale the final frame to
+              # the canvas (intermediate seek frames never reach here, so the resize
+              # costs one sws_scale rather than one per decoded frame).
+              if (frame.width.int32, frame.height.int32) != tl.res:
+                let oldFrame = frame
+                frame = scaleWithPad(frame, tl.res[0], tl.res[1], tl.bg, solidTag, padCtx)
+                av_frame_free(addr oldFrame)
+            else:
+              # No new frame decoded: keep the pre-initialized `frame` (nullFrame, or
+              # the last frame for RGB8 palette persistence) and drop the fallback.
+              av_frame_free(addr decoded)
 
-      # Cache the pre-effects frame: effects are per-timeline-frame (animated
-      # via `local`) and would compound when a source frame repeats.
-      if objList.len > 0:
-        av_frame_free(addr lastProcessedFrame)
-        lastProcessedFrame = av_frame_clone(frame)
-        lastFrameIndex = objList[0].index
+        # Effects take canvas pixels, so they run at the canvas size and the
+        # proxy scale comes after, as when compositing. A clip with no frame
+        # here leaves the proxy-sized nullFrame.
+        if objList.len > 0 and frame != nil and frame.width > 0 and frame.height > 0 and
+            (frame.width.int32, frame.height.int32) != tl.res:
+          let oldFrame = frame
+          frame = scaleWithPad(frame, tl.res[0], tl.res[1], tl.bg, solidTag, padCtx)
+          av_frame_free(addr oldFrame)
 
-      if objList.len > 0 and frame != nil and frame.width > 0 and frame.height > 0:
-        frame = applyEffects(frame, objList[0].effects, objList[0].local,
-          objList[0].dur, src = objList[0].src, srcSecs = objList[0].srcSecs)
+        # Cache the pre-effects frame: effects are per-timeline-frame (animated
+        # via `local`) and would compound when a source frame repeats.
+        if objList.len > 0:
+          av_frame_free(addr lastProcessedFrame)
+          lastProcessedFrame = av_frame_clone(frame)
+          let o = objList[0]
+          lastDecoded = (o.src, o.index, staticRotDeg(o.effects))
 
-      frame = finalizeFrame(frame, index)
+        if objList.len > 0 and frame != nil and frame.width > 0 and frame.height > 0:
+          frame = applyEffects(frame, objList[0].effects, objList[0].local,
+            objList[0].dur, src = objList[0].src, srcSecs = objList[0].srcSecs)
+
+        let scaledFrame = scaleProxyFrame(frame)
+        if scaledFrame != frame:
+          av_frame_free(addr frame)
+          frame = scaledFrame
+
+        frame = finalizeFrame(frame, index)
 
       yield (frame, index)
 
-    if fxGraph != nil:
-      fxGraph.cleanup()
-    if rotGraph != nil:
-      rotGraph.cleanup()
+    for e in fxGraphs:
+      e.graph.cleanup()
+    fxGraphs.setLen(0)
     burner.close()
-    if maskMatte != nil: av_frame_free(addr maskMatte)
-    if confineMatte != nil: av_frame_free(addr confineMatte)
+    for e in mattes.mitems:
+      av_frame_free(addr e.matte)
+    mattes.setLen(0)
     sws_free_context(addr scaleCtx)
+    sws_free_context(addr padCtx)
     sws_free_context(addr reformatCtx)
     sws_free_context(addr zoomCtx)
+    sws_free_context(addr fxConvCtx)
+    sws_free_context(addr overlayCtx)
+    sws_free_context(addr toRgbCtx)
+    sws_free_context(addr fromRgbCtx)
     av_frame_free(addr frame)
     av_frame_free(addr lastProcessedFrame)
     av_frame_free(addr nullFrame)
     for _, f in decodedCache:
       var df = f
       av_frame_free(addr df)
-    for _, s in srcs:
-      if s.still != nil:
-        var sf = s.still
-        av_frame_free(addr sf)
-      for d in s.decoders:
-        if d.held != nil:
-          var hf = d.held
-          av_frame_free(addr hf)
-        var p = d.decoder
-        avcodec_free_context(addr p)
-        if d.ownsCn: d.cn.close()
+    if keep == nil: sources.close()
     debug &"Total frames avoided decoding via seeks: {framesSaved}")

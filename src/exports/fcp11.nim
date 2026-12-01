@@ -1,10 +1,8 @@
-import std/[strformat, strutils, tables]
+import std/[algorithm, strformat, strutils, tables]
 from std/math import ceil, round
-import ../util/xml
-
 import ../[ffmpeg, log, media, timeline]
-import ../util/[fun, rational]
-import ../lib/speedmap
+import ../lib/[lang, paths]
+import ../util/[abspath, rational, speedmap, xml]
 
 #[
 Export a FCPXML 11 file readable with Final Cut Pro 10.6.8 or later.
@@ -97,15 +95,111 @@ func mediaFraction(frames: float64, tb: AVRational): string {.raises: [].} =
   let n = int64(round(frames * 1000))
   if n == 0: "0s" else: &"{n * tb.den}/{tb.num * 1000}s"
 
+func fcpLang(lang: Lang): string {.raises: [].} =
+  ## The two-letter code a caption role wants; English when unknown, since
+  ## the role needs one.
+  case $lang
+  of "eng", "und", "": "en"
+  of "spa": "es"
+  of "fra", "fre": "fr"
+  of "deu", "ger": "de"
+  of "ita": "it"
+  of "por": "pt"
+  of "jpn": "ja"
+  of "kor": "ko"
+  of "zho", "chi": "zh"
+  of "rus": "ru"
+  of "ara": "ar"
+  of "hin": "hi"
+  of "nld", "dut": "nl"
+  of "swe": "sv"
+  of "pol": "pl"
+  of "tur": "tr"
+  else: $lang # a three-letter tag is itself a language subtag
+
+type CueOrder = seq[(int64, int)] # each cue's start and index, by start
+
+func cueOrders(tl: v3): seq[CueOrder] {.raises: [].} =
+  ## Cues needn't be sorted, so search a sorted index of each track's.
+  for track in tl.c:
+    var order = newSeq[(int64, int)](track.cues.len)
+    for i, cue in track.cues: order[i] = (cue.start, i)
+    order.sort()
+    result.add order
+
+proc anchorCaptions(asset: XmlNode, tl: v3, orders: seq[CueOrder], clip: Clip,
+    startPoint: int64, lo, hi: int64, styleId: var int) {.raises: [].} =
+  ## The cues starting in timeline frames [lo, hi), connected to `asset`, the
+  ## clip they start during. A cue before the clip is clipped to its start.
+  for t, track in tl.c:
+    var hits: seq[int]
+    var k = orders[t].lowerBound((lo, 0))
+    while k < orders[t].len and orders[t][k][0] < hi:
+      hits.add orders[t][k][1]
+      inc k
+    hits.sort() # in track order
+    for i in hits:
+      template cue: Caption = track.cues[i]
+      let start = max(cue.start, clip.start)
+      let dur = cue.start + cue.dur - start
+      if dur > 0:
+        inc styleId
+        let caption = newElement("caption")
+        var name = cue.text
+        let nl = name.find('\n')
+        if nl >= 0: name = name[0 ..< nl]
+        caption.attrs = {
+          "lane": $(t + 1),
+          "offset": fraction(clip.offset + startPoint + start - clip.start, tl.tb),
+          "name": name,
+          "duration": fraction(dur, tl.tb),
+          "role": "SRT?captionFormat=SRT." & fcpLang(track.lang),
+        }.toXmlAttributes
+        let text = newElement("text")
+        let styled = newElement("text-style")
+        styled.attrs = {"ref": "ts" & $styleId}.toXmlAttributes
+        styled.add newText(cue.text)
+        text.add styled
+        caption.add text
+        let def = newElement("text-style-def")
+        def.attrs = {"id": "ts" & $styleId}.toXmlAttributes
+        let style = newElement("text-style")
+        style.attrs = {"font": "Helvetica", "fontSize": "63", "fontFace": "Regular",
+          "fontColor": "1 1 1 1", "backgroundColor": "0 0 0 0.75",
+          "alignment": "center"}.toXmlAttributes
+        def.add style
+        caption.add def
+        asset.add caption
+
+proc addMarkers(asset: XmlNode, tl: v3, clip: Clip, startPoint: int64,
+    lo, hi: int64) {.raises: [].} =
+  ## The markers starting in timeline frames [lo, hi), on `asset`, the clip
+  ## they start during: FCPXML keeps markers on clips, in the clip's own
+  ## time, and has no place for a color.
+  for m in tl.markers:
+    if m.start >= lo and m.start < hi:
+      let marker = newElement("marker")
+      var attrs = @{
+        "start": fraction(clip.offset + startPoint + m.start - clip.start, tl.tb),
+        # A span ends with its clip: nothing can carry it across the cut.
+        "duration": fraction(max(1'i64,
+          min(m.dur, clip.start + clip.dur - m.start)), tl.tb),
+        "value": m.name,
+      }
+      if m.note != "": attrs.add ("note", m.note)
+      marker.attrs = attrs.toXmlAttributes
+      asset.add marker
+
 proc makeClip(spine: XmlNode, tl: v3, sources: seq[MediaInfo],
-    ptrToIdx: Table[ptr string, int], projName: string, srcDur: int,
-    clip: Clip) =
+    ptrToIdx: Table[ptr string, int], clip: Clip): (XmlNode, int64) =
+  ## The clip's element, and its media's start point.
   let i = ptrToIdx.getOrDefault(clip.src)
   let startPoint = parseSMPTE(sources[i].timecode, tl.tb)
+  let srcDur = int(sources[i].duration * tl.tb)
 
   let asset = newElement("asset-clip")
   asset.attrs = {
-    "name": projName,
+    "name": agSplitFile(sources[i].path).name,
     "ref": "r" & $(i * 2 + 2),
     "offset": fraction(clip.start, tl.tb),
     "duration": fraction(clip.dur, tl.tb),
@@ -122,14 +216,19 @@ proc makeClip(spine: XmlNode, tl: v3, sources: seq[MediaInfo],
   let map = initSpeedMap(effectGroup)
   if map.mean != 1.0 or map.ramp:
     let timemap = newElement("timeMap")
-    proc point(time: int64, value: float64, interp: string) {.raises: [].} =
+    # A template, not a closure: capturing `tl` would copy the whole
+    # timeline on every call.
+    template point(time: int64, value: float64, interp: string) =
       let p = newElement("timept")
       p.attrs = {"time": fraction(time, tl.tb), "value": mediaFraction(value, tl.tb),
         "interp": interp}.toXmlAttributes
       timemap.add p
     point(0, 0.0, "smooth2")
     if not map.ramp:
-      point(int64(srcDur.float / map.mean), srcDur.float, "smooth2")
+      # A whole frame for the time, so the value follows from it: rounding
+      # the time alone would change the slope, which is the speed.
+      let t = max(1'i64, int64(srcDur.float / map.mean))
+      point(t, t.float * map.mean, "smooth2")
     else:
       # Straight lines between frames along the ramp follow it closely;
       # before and after the clip the media plays at its end speeds.
@@ -146,6 +245,7 @@ proc makeClip(spine: XmlNode, tl: v3, sources: seq[MediaInfo],
         point(clip.offset + clip.dur + int64(ceil((srcDur.float - value) / last)),
           srcDur.float, "linear")
     asset.add timemap
+  (asset, startPoint)
 
 proc addTransition(spine: XmlNode, tl: v3, dissolveId: string,
     t: Transition) {.raises: [].} =
@@ -171,7 +271,6 @@ proc fcp11WriteXml*(groupName: string, version: uint8, output: string,
   let resources = newElement("resources")
   fcpxml.add(resources)
 
-  var srcDur = 0
   var projName: string
   var ptrToIdx = initTable[ptr string, int]()
 
@@ -189,7 +288,6 @@ proc fcp11WriteXml*(groupName: string, version: uint8, output: string,
 
     if i == 0:
       projName = agSplitFile(mi.path).name
-      srcDur = assetDur
 
     let id = "r" & $(i * 2 + 1)
     let width = $tl.res[0]
@@ -220,10 +318,10 @@ proc fcp11WriteXml*(groupName: string, version: uint8, output: string,
 
   var clips: seq[Clip]
   var transitions: seq[Transition]
-  if tl.v.len > 0 and tl.v[0].len > 0:
+  if tl.hasBaseVideo:
     clips = tl.v[0]
     if tl.vt.len > 0: transitions = tl.vt[0]
-  elif tl.a.len > 0 and tl.a[0].len > 0:
+  elif tl.hasBaseAudio:
     clips = tl.a[0]
     if tl.at.len > 0: transitions = tl.at[0]
 
@@ -255,9 +353,11 @@ proc fcp11WriteXml*(groupName: string, version: uint8, output: string,
     for i in countdown(tl.a.len - 1, 1):
       for clip in tl.a[i]:
         if clip.src != nil:
-          spine.makeClip(tl, sources, ptrToIdx, projName, srcDur, clip)
+          discard spine.makeClip(tl, sources, ptrToIdx, clip)
 
   let plan = transitionPlan(clips, transitions)
+  let orders = cueOrders(tl)
+  var styleId = 0
   for i, clip in clips:
     if clip.src != nil:
       # A centered incoming transition is already emitted as the previous
@@ -265,7 +365,18 @@ proc fcp11WriteXml*(groupName: string, version: uint8, output: string,
       if plan[i].incoming >= 0 and
           transitions[plan[i].incoming].alignment == taStart:
         spine.addTransition(tl, dissolveId, transitions[plan[i].incoming])
-      spine.makeClip(tl, sources, ptrToIdx, projName, srcDur, clip)
+      let (asset, startPoint) = spine.makeClip(tl, sources, ptrToIdx, clip)
+      # Cues up to the next clip with media belong to this one: a gap writes
+      # no element, and cues before the first clip or after the last are
+      # those clips' too.
+      let lo = (if i == 0: 0'i64 else: clip.start)
+      var hi = high(int64)
+      for j in i + 1 ..< clips.len:
+        if clips[j].src != nil:
+          hi = clips[j].start
+          break
+      asset.anchorCaptions(tl, orders, clip, startPoint, lo, hi, styleId)
+      asset.addMarkers(tl, clip, startPoint, lo, hi)
       if plan[i].outgoing >= 0:
         spine.addTransition(tl, dissolveId, transitions[plan[i].outgoing])
 

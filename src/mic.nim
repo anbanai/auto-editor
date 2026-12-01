@@ -125,13 +125,12 @@ elif defined(windows):
         if device.media_types[j] == AVMEDIA_TYPE_AUDIO:
           hasAudio = true
           break
-      if not hasAudio:
-        continue
-      if fallback == nil:
-        fallback = device
-      let description = $device.device_description
-      if description.toLowerAscii.contains("usb"):
-        return ($device.device_name, description, "")
+      if hasAudio:
+        if fallback == nil:
+          fallback = device
+        let description = $device.device_description
+        if description.toLowerAscii.contains("usb"):
+          return ($device.device_name, description, "")
 
     if fallback != nil:
       let description = $fallback.device_description
@@ -222,7 +221,7 @@ proc initGapFiller*(stream: ptr AVStream): GapFiller =
     bytesPerFrame = (bits div 8) * par.ch_layout.nb_channels
   initGapFiller(stream.time_base, par.sample_rate, bytesPerFrame)
 
-proc hasPending*(g: GapFiller): bool = g.pending != nil
+proc hasPending*(g: GapFiller): bool {.inline.} = g.pending != nil
 
 proc feed*(g: var GapFiller, src: ptr AVPacket) =
   ## Take ownership of the next captured packet; `emit` hands it back, after
@@ -286,11 +285,11 @@ proc close*(g: var GapFiller) =
 type
   MicReaderArgs = object
     fmtCtx: ptr AVFormatContext
-    streamIndex: cint
     stop: ptr bool # the caller's Ctrl-C flag
-    quit: bool # set by close()
     packets: Channel[ptr AVPacket]
+    streamIndex: cint
     err: cint # why reading ended; 0 = asked to stop
+    quit: bool # set by close()
 
   MicReader* = ref object
     args: MicReaderArgs
@@ -306,16 +305,16 @@ proc readerLoop(a: ptr MicReaderArgs) {.thread.} =
     if ret == AVERROR_EAGAIN:
       # avfoundation never blocks; it just says nothing is ready yet.
       sleep(2)
-      continue
-    if ret < 0:
-      if not (a.stop[] or a.quit):
-        a.err = ret
-      break
-    if pkt.stream_index != a.streamIndex:
-      av_packet_unref(pkt)
-      continue
-    a.packets.send(pkt) # the consumer frees it
-    pkt = av_packet_alloc()
+    else:
+      if ret < 0:
+        if not (a.stop[] or a.quit):
+          a.err = ret
+        break
+      if pkt.stream_index == a.streamIndex:
+        a.packets.send(pkt) # the consumer frees it
+        pkt = av_packet_alloc()
+      else:
+        av_packet_unref(pkt)
   if pkt == nil:
     a.err = AVERROR(ENOMEM)
   else:

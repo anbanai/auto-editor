@@ -1,6 +1,5 @@
 import std/algorithm
 from std/math import round
-
 import ../[av, ffmpeg, log, timeline]
 import ../util/rational
 
@@ -45,11 +44,11 @@ func smartRenderPlan*(clips: openArray[Clip], keyframes: openArray[int64],
       let finalGopNeedsHold = i + 1 == keyframes.len and clipSrcEnd > sourceEnd
       if gopEnd > clipSrcEnd or gopEnd <= keyframe or finalGopNeedsHold:
         inc i
-        continue
-      result.addSpan(ssEncode, cursor, keyframe, clip.start + cursor - clip.offset)
-      result.addSpan(ssCopy, keyframe, gopEnd, clip.start + keyframe - clip.offset)
-      cursor = gopEnd
-      inc i
+      else:
+        result.addSpan(ssEncode, cursor, keyframe, clip.start + cursor - clip.offset)
+        result.addSpan(ssCopy, keyframe, gopEnd, clip.start + keyframe - clip.offset)
+        cursor = gopEnd
+        inc i
     result.addSpan(ssEncode, cursor, clipSrcEnd, clip.start + cursor - clip.offset)
 
 func smartPlanStats*(spans: openArray[SmartSpan]): SmartPlanStats =
@@ -79,24 +78,38 @@ func averageGopFrames*(keyframes: openArray[int64], sourceEnd: int64): int64 =
     return max(sourceEnd, 1)
   return max(frames div count, 1)
 
+func restartFrames(encoder: string, averageGop: int64): int64 =
+  ## What starting an encode run costs, in frames of a full render. Timed at
+  ## 720p: libx264, which stays open between runs, takes 3 ms, and libsvtav1
+  ## and libx265, opened again for each, 40 ms and up to 55 ms. A run also
+  ## decodes from the keyframe before it, half a GOP on average, at a tenth
+  ## of what a frame costs to encode. Other encoders keep a whole GOP's
+  ## worth, a guess on the safe side.
+  let opening =
+    case encoder
+    of "libx264": 6'i64
+    of "libx265": 16
+    of "libsvtav1": 24
+    else: return max(averageGop, 1)
+  opening + averageGop div 20
+
 func smartPlanIsWorthwhile*(stats: SmartPlanStats, timelineFrames,
-    sourceFrames, averageGop: int64): bool =
+    sourceFrames, averageGop: int64, encoder: string): bool =
   ## Estimate work in full-render frame equivalents. Demuxing the source is
-  ## substantially cheaper than decoding and encoding it, while restarting an
-  ## encoder costs about one GOP of useful work.
+  ## substantially cheaper than decoding and encoding it.
   if stats.copiedFrames <= 0 or timelineFrames <= 0:
     return false
   let scanCost = max(sourceFrames, 0) div 32
-  let restartCost = int64(stats.encodeRuns) * max(averageGop, 1)
+  let restartCost = int64(stats.encodeRuns) * restartFrames(encoder, averageGop)
   return stats.encodedFrames + scanCost + restartCost < timelineFrames
 
 proc applyPartialEncoderArgs*(encoder: ptr AVCodecContext, video: VideoSettings) =
   if video.bitrate >= 0:
     encoder.bit_rate = video.bitrate
   if video.crf >= 0:
-    discard av_opt_set_int(encoder.priv_data, "crf", video.crf.cint, 0)
+    encoder.priv_data.setOpt("crf", video.crf)
   if video.preset != "":
-    discard av_opt_set(encoder.priv_data, "preset", cstring(video.preset), 0)
+    encoder.priv_data.setOpt("preset", video.preset)
   if video.gop >= 1:
     encoder.gop_size = video.gop.cint
 
@@ -153,27 +166,30 @@ proc annexBToLengthPrefixed*(data: ptr uint8, size: int): seq[uint8] =
     let codeLen = startCodeLen(bytes, size, pos)
     if codeLen == 0:
       inc pos
-      continue
-    let nalStart = pos + codeLen
-    var next = nalStart
-    while next < size and startCodeLen(bytes, size, next) == 0:
-      inc next
-    result.appendNal(bytes, nalStart, next)
-    pos = next
+    else:
+      let nalStart = pos + codeLen
+      var next = nalStart
+      while next < size and startCodeLen(bytes, size, next) == 0:
+        inc next
+      result.appendNal(bytes, nalStart, next)
+      pos = next
 
 proc normalizeLengthPrefixed*(packet: ptr AVPacket,
-    parameterSets: openArray[uint8], label: string) =
-  ## Rewrite an Annex B packet in place as four-byte-length NALs, optionally
-  ## prefixed with `parameterSets`, preserving the packet's timing fields.
-  let bytes = cast[ptr UncheckedArray[uint8]](packet.data)
-  var start = 0
-  while start < packet.size.int and
-      startCodeLen(bytes, packet.size.int, start) == 0:
-    inc start
-  if start == packet.size.int and parameterSets.len == 0:
+    parameterSets: openArray[uint8], label: string, annexB: bool) =
+  ## Rewrite a packet in place as four-byte-length NALs, converting it from
+  ## Annex B when `annexB`, optionally prefixed with `parameterSets`,
+  ## preserving the packet's timing fields. The caller says which layout it
+  ## has: a length field of 256 to 511 reads as a start code.
+  if not annexB and parameterSets.len == 0:
     return
 
-  let payload = annexBToLengthPrefixed(packet.data, packet.size.int)
+  var payload: seq[uint8]
+  if annexB:
+    payload = annexBToLengthPrefixed(packet.data, packet.size.int)
+  else:
+    payload.setLen(packet.size.int)
+    if payload.len > 0:
+      copyMem(addr payload[0], packet.data, payload.len)
   let pts = packet.pts
   let dts = packet.dts
   let duration = packet.duration
@@ -185,10 +201,10 @@ proc normalizeLengthPrefixed*(packet: ptr AVPacket,
   if av_new_packet(packet, total.cint) < 0:
     error "Could not allocate normalized " & label & " packet"
   if parameterSets.len > 0:
-    copyMem(packet.data, unsafeAddr parameterSets[0], parameterSets.len)
+    copyMem(packet.data, addr parameterSets[0], parameterSets.len)
   if payload.len > 0:
     copyMem(cast[pointer](cast[int](packet.data) + parameterSets.len),
-      unsafeAddr payload[0], payload.len)
+      addr payload[0], payload.len)
   packet.pts = pts
   packet.dts = dts
   packet.duration = duration

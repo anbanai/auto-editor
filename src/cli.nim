@@ -1,5 +1,5 @@
 import std/[macros, strformat, strutils]
-import ./util/suggest
+import ./lib/suggest
 
 type Categories* = enum
   cNone cEdit cTl cUrl cDis cCon cVid cAud cMis
@@ -32,21 +32,21 @@ const actionsRef = Link(href: "https://auto-editor.com/ref/actions",
 
 type OptKind* = enum
   Regular # expecting = $datum
-  Flag    # $datum = true
+  Flag # $datum = true
   Special # args.`export` = parseExportString("$datum")
 
 type CliOption* = enum
   coNone, coIsDebug, coSplitWords, coLanguage, coFormat, coOutput, coTranslate, coQueue,
     coPrompt, coThreads, coThreshold, coIsJson, coEncoders, coDecoders, coCodecs, coEdit,
     coTimebase, coDisplay, coNoCache, coAsJson, coShell, coWhenActive, coWhenInactive, coMargin,
-    coSmooth, coTransition, coCutOut, coAddIn, coSetSpeed, coSetAction, coSilentSpeed,
+    coSmooth, coTransition, coCutOut, coAddIn, coSetSpeed, coSetAction, coMarker, coSilentSpeed,
     coVideoSpeed, coPremiere, coResolve, coFinalCutPro, coShotcut, coKdenlive, coExport,
     coFrameRate, coSampleRate, coResolution, coBackground, coYtDlpLocation,
     coOutputFormat, coYtDlpExtras, coProgress, coQuiet, coPreview, coVn, coAn, coSn,
-    coDn, coFaststart, coNoFaststart, coFragmented, coNoFragmented, coVcodec,
-    coVideoBitrate, coCrf, coGop, coVprofile, coPreset, coPixFmt, coScale, coFont, coNoSeek,
-    coNoPartialLossless, coAcodec, coLayout, coAudioBitrate, coMixAudioStreams,
-    coAudioNormalize, coOpen, coNoOpen, coKey, coShowVersion, coWebCodecs, coWhen
+    coDn, coFaststart, coNoFaststart, coFragmented, coNoFragmented, coChapters,
+    coNoChapters, coVcodec, coVideoBitrate, coCrf, coGop, coVprofile, coPreset, coPixFmt,
+    coScale, coFont, coNoSeek, coNoPartialLossless, coAcodec, coLayout, coAudioBitrate,
+    coMixAudioStreams, coAudioNormalize, coOpen, coNoOpen, coKey, coShowVersion, coWebCodecs, coWhen
 
 type OptDef* = object
   names*: string
@@ -107,7 +107,7 @@ const whisperOptions*: seq[OptDef] = @[
   OptDef(names: "-sw, --split-word, --split-words", kind: Flag, datum: coSplitWords,
     help: "Output one word per cue instead of full segments"),
   OptDef(names: "-l, --language", datum: coLanguage, metavar: "LANG",
-    help: "Set the language instead of using \"auto\". Examples: en, ja"),
+    help: "Set the language instead of using \"auto\": a code like en, eng, or en-US, or a name like english. With the apple model, a locale like en_US"),
   OptDef(names: "-f, --format", datum: coFormat, metavar: "FORMAT",
     help: "Output in a specific format {text|srt|json} (default text)"),
   OptDef(names: "-o, --output", datum: coOutput, metavar: "FILE",
@@ -115,7 +115,7 @@ const whisperOptions*: seq[OptDef] = @[
   OptDef(names: "-tr, --translate", kind: Flag, datum: coTranslate,
     help: "Translate from source language to english"),
   OptDef(names: "--queue", datum: coQueue, metavar: "SECS",
-    help: "The maximum size in seconds of a single transcribed segment (default 30)"),
+    help: "The maximum size in seconds of a single transcribed segment (default 30, or 120 with parakeet models)"),
   OptDef(names: "--prompt", datum: coPrompt, metavar: "TEXT",
     help: "Bias transcription toward given vocabulary/spelling (e.g. names, jargon)"),
   OptDef(names: "--threads", datum: coThreads, metavar: "N",
@@ -182,10 +182,7 @@ Examples:
   --smooth 0  # Turn off smoothing"""),
   OptDef(names: "--transition", c: cEdit, datum: coTransition,
     metavar: "KIND:DURATION[:MIN-CUT]", help: """
-Add linked video/audio transitions at cuts and at the timeline ends. KIND is
-dissolve, a Premiere Pro transition like push or clock-wipe, or an audio
-crossfade (constant-power, exponential-fade). Skip cuts whose removed source
-interval is shorter than MIN-CUT (default 1sec)."""),
+Add linked video/audio transitions at cuts and at the timeline ends. KIND is dissolve, a Premiere Pro transition like push or clock-wipe, or an audio crossfade (constant-power, exponential-fade). Skip cuts whose removed source interval is shorter than MIN-CUT (default 1sec)."""),
   OptDef(names: "-o, --output", c: cEdit, datum: coOutput,
     metavar: "FILE", help: "Set the name/path of the new output file"),
   OptDef(names: "--cut-out, --cut", c: cEdit, datum: coCutOut,
@@ -200,6 +197,13 @@ interval is shorter than MIN-CUT (default 1sec)."""),
 Examples:
   --set-action nil,0,5sec
   --set-action speed:1.5,varispeed:1.5,30sec,end"""),
+  OptDef(names: "--marker", c: cEdit, datum: coMarker,
+    metavar: "TIME[..END][,NAME[,COLOR[,NOTE]]]",
+    help: """Mark a point, or a span to END, in the input's time; it lands where the edit puts that time
+COLOR is one of: blue (default), red, orange, yellow, green, cyan, purple, pink, white. NOTE may hold commas
+Examples:
+  --marker 30sec,Intro
+  --marker 60sec..90sec,Q&A,green,Questions, then answers"""),
   OptDef(names: "--silent-speed", c: cEdit, datum: coSilentSpeed, metavar: "NUM",
     hidden: true,
     help: "[Deprecated] Set speed of inactive segments to NUM. (default is 99999)"),
@@ -261,6 +265,10 @@ Examples:
     help: &"Use {fragmented} mp4/mov to allow playback before video is complete."),
   OptDef(names: "--no-fragmented", c: cCon, kind: Flag, datum: coNoFragmented,
     help: "Do not use fragmented mp4/mov for better compatibility (default)"),
+  OptDef(names: "--chapters", c: cCon, kind: Flag, datum: coChapters,
+    help: "Write each named marker as a chapter, running for its span or else up to the next one (default)"),
+  OptDef(names: "--no-chapters", c: cCon, kind: Flag, datum: coNoChapters,
+    help: "Do not write named markers as chapters"),
 
   OptDef(names: "-c:v, -vcodec, --video-codec", c: cVid, datum: coVcodec,
     metavar: "ENCODER", help: "Set video codec for output media"),
@@ -359,26 +367,24 @@ func optionDidYouMean*(key: string, opts: seq[OptDef]): string =
 proc writeZshOptions(name: string, opts: seq[OptDef]) =
   echo "  " & name & "=("
   for opt in opts:
-    if opt.hidden:
-      continue
-    let desc =
-      if opt.help != "":
-        opt.help.split('\n')[0].replace("'", "'\\''").replace(":", "\\:")
-      else: ""
-    for name in opt.names.split(", "):
-      let n = name.strip().replace(":", "\\:")
-      if desc != "":
-        echo "    '" & n & ":" & desc & "'"
-      else:
-        echo "    '" & n & "'"
+    if not opt.hidden:
+      let desc =
+        if opt.help != "":
+          opt.help.split('\n')[0].replace("'", "'\\''").replace(":", "\\:")
+        else: ""
+      for name in opt.names.split(", "):
+        let n = name.strip().replace(":", "\\:")
+        if desc != "":
+          echo "    '" & n & ":" & desc & "'"
+        else:
+          echo "    '" & n & "'"
   echo "  )"
 
 proc zshcomplete*() =
   var locals = @["subcommands", "options"]
   for cmd in commands:
-    if not cmd.shellCompletion:
-      continue
-    locals.add cmd.name & "_options"
+    if cmd.shellCompletion:
+      locals.add cmd.name & "_options"
 
   echo "#compdef auto-editor"
   echo ""
@@ -386,18 +392,16 @@ proc zshcomplete*() =
   echo "  local -a " & locals.join(" ")
   echo "  subcommands=("
   for cmd in commands:
-    if not cmd.shellCompletion:
-      continue
-    if cmd.help != "":
-      echo "    '" & cmd.name & ":" & cmd.help.replace("'", "'\\''") & "'"
-    else:
-      echo "    '" & cmd.name & "'"
+    if cmd.shellCompletion:
+      if cmd.help != "":
+        echo "    '" & cmd.name & ":" & cmd.help.replace("'", "'\\''") & "'"
+      else:
+        echo "    '" & cmd.name & "'"
   echo "  )"
   writeZshOptions("options", mainOptions)
   for cmd in commands:
-    if not cmd.shellCompletion:
-      continue
-    writeZshOptions(cmd.name & "_options", cmd.opts)
+    if cmd.shellCompletion:
+      writeZshOptions(cmd.name & "_options", cmd.opts)
   echo """
   if (( CURRENT == 2 )); then
     _describe 'command' subcommands
@@ -406,13 +410,12 @@ proc zshcomplete*() =
   else
     case "$words[2]" in"""
   for cmd in commands:
-    if not cmd.shellCompletion:
-      continue
-    echo "      " & cmd.name & ")"
-    echo "        _describe 'option' " & cmd.name & "_options"
-    if cmd.files:
-      echo "        _files"
-    echo "        ;;"
+    if cmd.shellCompletion:
+      echo "      " & cmd.name & ")"
+      echo "        _describe 'option' " & cmd.name & "_options"
+      if cmd.files:
+        echo "        _files"
+      echo "        ;;"
   echo """      *)
         _describe 'option' options
         _files
@@ -466,8 +469,8 @@ macro genCmdCases*(keyIdent: untyped): untyped =
 
 const argsFlagOptions = {
   coPreview, coVn, coAn, coSn, coDn, coFaststart, coNoFaststart, coFragmented,
-  coNoFragmented, coNoSeek, coNoPartialLossless, coMixAudioStreams, coOpen,
-  coNoOpen, coWebCodecs,
+  coNoFragmented, coChapters, coNoChapters, coNoSeek, coNoPartialLossless,
+  coMixAudioStreams, coOpen, coNoOpen, coWebCodecs,
 }
 
 func flagTarget(opt: CliOption): string {.compileTime.} =

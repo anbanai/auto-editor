@@ -1,4 +1,4 @@
-import std/[math, strutils, strformat, parseutils]
+import std/[math, parseutils, strformat, strutils]
 
 proc av_get_known_color_name(color_idx: cint, rgbp: ptr ptr uint8): cstring
     {.importc, header: "<libavutil/parseutils.h>".}
@@ -51,7 +51,7 @@ func toRgb*(color: RGBColor, colorspace = 1, fullRange = false): RGBColor =
     return color
   let (r, g, b) = yuvToRgb(color.red.float, color.green.float, color.blue.float,
     yuvMatrix(colorspace), fullRange)
-  func toByte(v: float): uint8 = uint8(round(clamp(v, 0.0, 1.0) * 255))
+  func toByte(v: float): uint8 {.inline.} = uint8(round(clamp(v, 0.0, 1.0) * 255))
   RGBColor(red: toByte(r), green: toByte(g), blue: toByte(b))
 
 func findColor(name: string): RGBColor {.raises: [ValueError].} =
@@ -70,7 +70,9 @@ func findColor(name: string): RGBColor {.raises: [ValueError].} =
 func parseColor*(hexString: string): RGBColor {.raises: [ValueError].} =
   if hexString.toLowerAscii.startsWith("yuv#"):
     let hexValue = hexString.substr(4)
-    if hexValue.len != 6 or parseHex[uint8](hexValue[0..1], result.red) != 2 or
+    # parseHex skips '_', so it can't reject one on its own.
+    if hexValue.len != 6 or not hexValue.allCharsInSet(HexDigits) or
+        parseHex[uint8](hexValue[0..1], result.red) != 2 or
         parseHex[uint8](hexValue[2..3], result.green) != 2 or
         parseHex[uint8](hexValue[4..5], result.blue) != 2:
       raise newException(ValueError, &"Invalid YUV color: {hexString}. Expected yuv#YYUUVV format.")
@@ -84,6 +86,8 @@ func parseColor*(hexString: string): RGBColor {.raises: [ValueError].} =
       raise newException(ValueError, "Unknown color name: " & hexString)
 
   let hexValue = hexString.substr(1)
+  if not hexValue.allCharsInSet(HexDigits):
+    raise newException(ValueError, &"Invalid hex color: {hexString}")
   case hexValue.len
   of 3:
     if parseHex(hexValue[0] & hexValue[0], result.red) != 2 or
@@ -96,4 +100,5 @@ func parseColor*(hexString: string): RGBColor {.raises: [ValueError].} =
         parseHex[uint8](hexValue[4..5], result.blue) != 2:
       raise newException(ValueError, &"Invalid 6-digit hex color format: {hexString}")
   else:
-    raise newException(ValueError, &"Invalid hex color string length: {hexString}. Expected #RGB or #RRGGBB format.")
+    raise newException(ValueError,
+      &"Invalid hex color string length: {hexString}. Expected #RGB or #RRGGBB format.")

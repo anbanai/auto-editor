@@ -6,6 +6,7 @@ var enableHevc = getEnv("DISABLE_HEVC").len == 0 and not defined(emscripten)
 var enableWhisper = getEnv("DISABLE_WHISPER").len == 0
 var enableVpl = getEnv("DISABLE_VPL").len == 0 and not defined(macosx)
 var enableLibass = getEnv("DISABLE_LIBASS").len == 0
+var enableWebp = getEnv("ENABLE_WEBP").len > 0 and not defined(emscripten)
 
 when defined(danger) or defined(release):
   switch("panics", "on")
@@ -121,6 +122,8 @@ if not defined(dynamic):
     switch("passL", "-lSvtAv1Enc")
   if enableHevc:
     switch("passL", "-lx265")
+  if enableWebp:
+    switch("passL", "-lwebpmux -lwebp -lsharpyuv")
   when not defined(emscripten):
     if enableVpl and not (hostCPU == "arm64" and hostOS == "windows") and
         not (hostCPU == "arm" and hostOS == "linux"):
@@ -192,7 +195,9 @@ if not defined(dynamic) and enableWhisper:
   elif hostOS != "windows" and not defined(emscripten):
     # Windows builds use llvm-mingw (no libgomp); ggml is built with
     # GGML_OPENMP=OFF there and uses its own threadpool.
-    switch("passL", "-lgomp")
+    # Minimal Linux installs, like Ubuntu 24.04, lack libgomp.so.1, so the
+    # release links GCC's static copy.
+    switch("passL", when defined(linux): "-l:libgomp.a" else: "-lgomp")
 
 if not defined(dynamic):
   if enableHevc or enableWhisper or defined(linux):

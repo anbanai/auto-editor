@@ -4,9 +4,10 @@
 ## what it holds. Output matches xmltree's `$` except that attributes keep
 ## insertion order.
 
-import std/[parsexml, streams, tables]
+import std/tables
 import std/macros except error
 import ../log
+import ../lib/xmllexer
 
 type
   XmlAttributes* = seq[(string, string)]
@@ -16,36 +17,38 @@ type
     xnText
     xnVerbatimText # written without escaping
 
-  XmlNode* = ref object
+  # A tree, never a cycle: acyclic spares ORC tracking every node as a
+  # possible cycle root, which costs more than parsing on large imports.
+  XmlNode* {.acyclic.} = ref object
     kind*: XmlNodeKind
     str: string # the element name, or a text node's text
     attrs*: XmlAttributes
     children: seq[XmlNode]
 
-func newElement*(tag: string): XmlNode =
+func newElement*(tag: string): XmlNode {.inline.} =
   XmlNode(str: tag)
 
-func newText*(text: string): XmlNode =
+func newText*(text: string): XmlNode {.inline.} =
   XmlNode(kind: xnText, str: text)
 
-func newVerbatimText*(text: string): XmlNode =
+func newVerbatimText*(text: string): XmlNode {.inline.} =
   XmlNode(kind: xnVerbatimText, str: text)
 
 func newXmlTree*(tag: string, children: openArray[XmlNode],
-    attrs: XmlAttributes = @[]): XmlNode =
+    attrs: XmlAttributes = @[]): XmlNode {.inline.} =
   XmlNode(str: tag, attrs: attrs, children: @children)
 
-func toXmlAttributes*(pairs: varargs[(string, string)]): XmlAttributes =
+func toXmlAttributes*(pairs: varargs[(string, string)]): XmlAttributes {.inline.} =
   @pairs
 
-func add*(parent, child: XmlNode) =
+func add*(parent, child: XmlNode) {.inline.} =
   parent.children.add child
 
-func len*(n: XmlNode): int =
+func len*(n: XmlNode): int {.inline.} =
   ## The number of children.
   n.children.len
 
-func tag*(n: XmlNode): string =
+func tag*(n: XmlNode): string {.inline.} =
   n.str
 
 iterator items*(n: XmlNode): XmlNode =
@@ -206,13 +209,19 @@ type
   XmlTooDeep = object of CatchableError
 
   XmlReader = object
-    x: XmlParser
+    x: XmlLexer
     errors: seq[string]
     tags: seq[string] # literals: a copy shares their storage
     tagIds: Table[string, int]
 
 proc parseElement(r: var XmlReader, depth: int): XmlNode
-    {.raises: [IOError, OSError, ValueError, XmlTooDeep].}
+    {.raises: [IOError, XmlTooDeep].}
+
+template addError(r: var XmlReader, msg: string) =
+  # Only the first error is reported, and `errorMsg` rereads the file up to
+  # the error, so a template skips that for the rest of a broken document.
+  if r.errors.len == 0:
+    r.errors.add msg
 
 proc addText(parent: XmlNode, text: string) =
   # Adjacent runs share one node: innerText reads the same, with fewer nodes.
@@ -222,7 +231,7 @@ proc addText(parent: XmlNode, text: string) =
     parent.children.add newText(text)
 
 proc parseChildren(r: var XmlReader, n: XmlNode, depth: int)
-    {.raises: [IOError, OSError, ValueError, XmlTooDeep].} =
+    {.raises: [IOError, XmlTooDeep].} =
   if depth > xmlMaxDepth:
     raise newException(XmlTooDeep, "")
   while true:
@@ -231,10 +240,10 @@ proc parseChildren(r: var XmlReader, n: XmlNode, depth: int)
       if r.x.elementName == n.str:
         r.x.next()
       else:
-        r.errors.add errorMsg(r.x, "</" & n.str & "> expected")
+        r.addError errorMsg(r.x, "</" & n.str & "> expected")
       return
     of xmlEof:
-      r.errors.add errorMsg(r.x, "</" & n.str & "> expected")
+      r.addError errorMsg(r.x, "</" & n.str & "> expected")
       return
     of xmlCharData, xmlWhitespace, xmlCData:
       n.addText r.x.charData
@@ -246,16 +255,16 @@ proc parseChildren(r: var XmlReader, n: XmlNode, depth: int)
     of xmlComment, xmlPI, xmlSpecial:
       r.x.next()
     of xmlError:
-      r.errors.add errorMsg(r.x)
+      r.addError errorMsg(r.x)
       r.x.next()
     of xmlElementStart, xmlElementOpen:
       n.children.add r.parseElement(depth)
     of xmlAttribute, xmlElementClose:
-      r.errors.add errorMsg(r.x, "<some_tag> expected")
+      r.addError errorMsg(r.x, "<some_tag> expected")
       r.x.next()
 
 proc parseElement(r: var XmlReader, depth: int): XmlNode
-    {.raises: [IOError, OSError, ValueError, XmlTooDeep].} =
+    {.raises: [IOError, XmlTooDeep].} =
   let id = r.tagIds.getOrDefault(r.x.elementName, -1)
   result = newElement(if id >= 0: r.tags[id] else: r.x.elementName)
   if r.x.kind == xmlElementOpen:
@@ -269,11 +278,11 @@ proc parseElement(r: var XmlReader, depth: int): XmlNode
         r.x.next()
         break
       of xmlError:
-        r.errors.add errorMsg(r.x)
+        r.addError errorMsg(r.x)
         r.x.next()
         break
       else:
-        r.errors.add errorMsg(r.x, "'>' expected")
+        r.addError errorMsg(r.x, "'>' expected")
         r.x.next()
         break
   else:
@@ -286,17 +295,15 @@ proc parseXmlFile*(path: string, knownTags: openArray[string] = []): XmlNode
   ## CDATA reads as text; comments and processing instructions are left out.
   ## Elements named in `knownTags`, a const list, share its strings instead
   ## of each holding a copy of its name.
-  var s: FileStream
+  var r: XmlReader
   try:
-    s = openFileStream(path)
+    r.x.open(path)
   except IOError:
     error "Cannot read: " & path
-  var r: XmlReader
   for i, tag in knownTags:
     r.tags.add tag
     r.tagIds[tag] = i
   try:
-    r.x.open(s, path)
     while true:
       r.x.next()
       case r.x.kind
@@ -304,17 +311,18 @@ proc parseXmlFile*(path: string, knownTags: openArray[string] = []): XmlNode
         try:
           result = r.parseElement(0)
         except XmlTooDeep:
-          r.errors.add errorMsg(r.x, "elements nested deeper than " &
+          r.addError errorMsg(r.x, "elements nested deeper than " &
             $xmlMaxDepth & " levels")
         break
       of xmlWhitespace, xmlSpecial, xmlPI: discard
       of xmlError:
-        r.errors.add errorMsg(r.x)
+        r.addError errorMsg(r.x)
       else:
-        r.errors.add errorMsg(r.x, "<some_tag> expected")
+        r.addError errorMsg(r.x, "<some_tag> expected")
         break
-    r.x.close()
-  except IOError, OSError, ValueError:
+  except IOError:
     error "Cannot read: " & path
+  finally:
+    r.x.close()
   if r.errors.len > 0:
     error "Failed to parse XML: " & r.errors[0]
