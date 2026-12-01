@@ -1,8 +1,7 @@
-import std/[math, strformat, strutils, sequtils, tables]
-
+import std/[math, sequtils, strformat, strutils, tables]
 import ./[ffmpeg, log]
-import ./util/[lang, rational]
-import ./lib/audioutil
+import ./lib/[audioutil, lang, suggest]
+import ./util/rational
 
 var useWebCodecs* = false
 
@@ -150,15 +149,51 @@ proc resolveEncoderContext*(ctx: var ptr AVCodecContext) =
     avcodec_free_context(addr ctx)
     ctx = replacement
 
-proc initCodec*(name: string): ptr AVCodec =
-  if name == "opus":
-    return avcodec_find_encoder_by_name("libopus")
+const codecAliases = {
+  "h265": "hevc", "x265": "libx265", "x264": "libx264", "avc": "h264",
+  "svtav1": "libsvtav1", "svt-av1": "libsvtav1", "opus": "libopus",
+  "lame": "libmp3lame", "pcm": "pcm_s16le",
+}
 
+func codecAlias*(name: string): string {.raises: [].} =
+  ## The encoder name for what people commonly call a codec, as `h265` for
+  ## hevc. FFmpeg's own names are all lowercase.
+  result = name.toLowerAscii
+  for (alias, real) in codecAliases:
+    if result == alias:
+      return real
+
+proc initCodec*(name: string): ptr AVCodec =
+  let name = codecAlias(name)
   result = avcodec_find_encoder_by_name(name.cstring)
   if result == nil:
     let desc = avcodec_descriptor_get_by_name(name.cstring)
     if desc != nil:
       result = avcodec_find_encoder(desc.id)
+
+const neverSuggest = ["h263", "libx264rgb", "prores_aw", "ac3_fixed",
+  "mp2fixed", "pcm_bluray", "hdr"]
+
+func suggestable(name: string): bool {.raises: [].} =
+  name notin neverSuggest and not name.endsWith("_planar")
+
+proc encoderNames(): seq[string] =
+  var opaque: pointer = nil
+  while true:
+    let c = av_codec_iterate(addr opaque)
+    if c == nil:
+      break
+    if av_codec_is_encoder(c) != 0:
+      for name in [$c.name, $avcodec_get_name(c.id)]:
+        if name.suggestable:
+          result.add name
+  for (alias, real) in codecAliases:
+    if avcodec_find_encoder_by_name(real.cstring) != nil:
+      result.add alias
+  result = result.deduplicate()
+
+proc unknownEncoder(name: string) {.noreturn.} =
+  error &"Encoder not found: {name}{didYouMean(name, encoderNames())}"
 
 proc initEnCtx(codec: ptr AVCodec): ptr AVCodecContext =
   let encoderCtx = avcodec_alloc_context3(codec)
@@ -179,7 +214,7 @@ proc initEncoder*(id: AVCodecID): (ptr AVCodec, ptr AVCodecContext) =
 proc initEncoder*(name: string): (ptr AVCodec, ptr AVCodecContext) =
   let codec = initCodec(name)
   if codec == nil:
-    error "Unknown encoder: " & name
+    unknownEncoder(name)
   return (codec, initEnCtx(codec))
 
 proc findSoftwareDecoder(codecId: AVCodecID): ptr AVCodec =
@@ -218,7 +253,17 @@ proc findDecoder*(codecId: AVCodecID): ptr AVCodec =
 proc canDecode*(codecId: AVCodecID): bool =
   findDecoder(codecId) != nil
 
-proc initDecoder*(codecpar: ptr AVCodecParameters): ptr AVCodecContext =
+proc setOpt*(obj: pointer, name: cstring, value: int) {.inline.} =
+  ## Sets an FFmpeg option on `obj`, ignoring one it doesn't have, since some
+  ## encoders lack an option others take.
+  discard av_opt_set_int(obj, name, value.int64, 0)
+
+proc setOpt*(obj: pointer, name: cstring, value: string) {.inline.} =
+  discard av_opt_set(obj, name, value.cstring, 0)
+
+proc initDecoder*(codecpar: ptr AVCodecParameters,
+    threads: cint = 0): ptr AVCodecContext =
+  ## `threads` is FFmpeg's thread_count: 0 picks one per core.
   var codec = findDecoder(codecpar.codec_id)
   if codec == nil:
     error &"Decoder not found: {avcodec_get_name(codecpar.codec_id)}"
@@ -227,12 +272,13 @@ proc initDecoder*(codecpar: ptr AVCodecParameters): ptr AVCodecContext =
   if result == nil:
     error "Could not allocate decoder ctx"
 
-  result.thread_count = 0 # Auto-detect CPU cores
+  result.thread_count = threads
   if result.codec_type == AVMEDIA_TYPE_VIDEO:
     result.thread_type = FF_THREAD_FRAME or FF_THREAD_SLICE
 
   let ret = avcodec_parameters_to_context(result, codecpar)
   if ret < 0:
+    avcodec_free_context(addr result)
     error &"Failed to copy codec parameters: {av_err2str(ret)}"
 
   if avcodec_open2(result, codec, nil) < 0:
@@ -244,12 +290,13 @@ proc initDecoder*(codecpar: ptr AVCodecParameters): ptr AVCodecContext =
         if codec != nil:
           result = avcodec_alloc_context3(codec)
           if result != nil:
-            result.thread_count = 0
+            result.thread_count = threads
             if result.codec_type == AVMEDIA_TYPE_VIDEO:
               result.thread_type = FF_THREAD_FRAME or FF_THREAD_SLICE
             if avcodec_parameters_to_context(result, codecpar) >= 0 and
                 avcodec_open2(result, codec, nil) >= 0:
               return
+    avcodec_free_context(addr result)
     error "Could not open codec"
 
 type InputContainer* = object
@@ -260,7 +307,7 @@ type InputContainer* = object
   subtitle*: seq[ptr AVStream]
 
 proc openFormatCtx*(file: cstring): ptr AVFormatContext {.raises: [IOError].} =
-  var ret = avformat_open_input(addr result, file, nil, nil)
+  let ret = avformat_open_input(addr result, file, nil, nil)
   if ret == AVERROR(ENOENT):
     raise newException(IOError, &"Input file doesn't exist: {file}")
   elif ret == AVERROR_INVALIDDATA:
@@ -305,6 +352,11 @@ proc quarterTurns*(par: ptr AVCodecParameters): int =
   if ccw != ccw: return 0 # NaN: not a rotation
   floorMod(int(round(-ccw / 90)), 4)
 
+proc startPts*(formatCtx: ptr AVFormatContext, stream: ptr AVStream): int64 =
+  let start = formatCtx.start_time
+  if start == ffmpeg.AV_NOPTS_VALUE: 0'i64
+  else: av_rescale_q(start, AVRational(num: 1, den: AV_TIME_BASE), stream.time_base)
+
 proc scanPackets(formatCtx: ptr AVFormatContext, stream: ptr AVStream,
     minDuration: int64): tuple[endPts, count: int64] =
   ## Read `stream`'s packets from where the demuxer is: the furthest packet
@@ -323,20 +375,69 @@ proc scanVideoLength*(formatCtx: ptr AVFormatContext, video: ptr AVStream): AVRa
   ## the furthest packet end, or the frame count if they have no timestamps.
   let (endPts, frames) = scanPackets(formatCtx, video, 1)
   if endPts > 0:
-    return endPts * video.time_base
+    return (endPts - formatCtx.startPts(video)) * video.time_base
   if frames > 0 and video.avg_frame_rate.isValid:
     return AVRational(num: cint(frames * video.avg_frame_rate.den),
       den: video.avg_frame_rate.num)
   AVRational(num: 0, den: 1)
 
+proc setActiveStream*(container: InputContainer,
+    index: cint): seq[AVDiscard] {.discardable.} =
+  ## Tell the demuxer to discard packets for every stream except `index`, so
+  ## av_read_frame skips demuxing streams we don't decode (e.g. video while
+  ## analyzing audio). Returns the levels the streams had, for
+  ## restoreDiscards() to put back when the container is read again.
+  let n = container.formatContext.nb_streams.int
+  result = newSeq[AVDiscard](n)
+  for i in 0 ..< n:
+    let s = container.formatContext.streams[i]
+    result[i] = s.discardLevel
+    s.discardLevel = (if s.index == index: AVDISCARD_DEFAULT else: AVDISCARD_ALL)
+
+proc restoreDiscards*(container: InputContainer, levels: seq[AVDiscard]) =
+  ## A demuxer discards some streams by its own choice (mov, a data stream
+  ## of zero-length samples), so the levels are put back, not cleared.
+  # A demuxer can add streams as it reads (MPEG-TS); those keep their level.
+  for i in 0 ..< min(levels.len, container.formatContext.nb_streams.int):
+    container.formatContext.streams[i].discardLevel = levels[i]
+
+const tailScan = 10 * AV_TIME_BASE
+  ## How far before a container's stated end the scan for the audio's end
+  ## starts.
+
+proc audioEnd(formatCtx: ptr AVFormatContext, audio: ptr AVStream): int64 =
+  ## The furthest end of `audio`'s packets, or 0 with none.
+  # The last packets alone tell it, so read only the file's tail when the
+  # demuxer can seek there: reading a whole file grows with its length.
+  if formatCtx.duration != AV_NOPTS_VALUE and formatCtx.duration > tailScan:
+    let start = (if formatCtx.start_time == AV_NOPTS_VALUE: 0'i64 else: formatCtx.start_time)
+    let target = start + formatCtx.duration - tailScan
+    if ffmpeg.av_seek_frame(formatCtx, -1, target, AVSEEK_FLAG_BACKWARD) >= 0:
+      let targetPts = av_rescale_q(target, AVRational(num: 1, den: AV_TIME_BASE),
+        audio.time_base)
+      let endPts = scanPackets(formatCtx, audio, 0).endPts
+      # Nothing past the seek's target means the tail isn't where the audio
+      # ends: it stops sooner, the stated duration is too long, or the
+      # timestamps jump back. Only the whole file tells then.
+      if endPts > targetPts:
+        result = endPts
+  if result == 0:
+    discard ffmpeg.av_seek_frame(formatCtx, -1, 0, AVSEEK_FLAG_BACKWARD)
+    result = scanPackets(formatCtx, audio, 0).endPts
+
 proc mediaLength*(container: InputContainer): AVRational =
   # Result is in seconds.
-  var formatCtx = container.formatContext
-  discard ffmpeg.av_seek_frame(formatCtx, -1, 0, AVSEEK_FLAG_BACKWARD)
+  let formatCtx = container.formatContext
 
   if container.audio.len > 0:
     let audio = container.audio[0]
-    return scanPackets(formatCtx, audio, 0).endPts * audio.time_base
+    # Only the audio's packets count: let the demuxer skip the rest instead
+    # of reading every video frame off the disk.
+    let levels = container.setActiveStream(audio.index)
+    defer: container.restoreDiscards(levels)
+    let endPts = audioEnd(formatCtx, audio)
+    return (if endPts > 0: endPts - formatCtx.startPts(audio) else: 0) *
+      audio.time_base
 
   if container.video.len > 0:
     let video = container.video[0]
@@ -345,59 +446,79 @@ proc mediaLength*(container: InputContainer): AVRational =
     if video.duration != AV_NOPTS_VALUE:
       return video.duration * video.time_base
     # Matroska, WebP and AVIF give streams no duration of their own.
+    discard ffmpeg.av_seek_frame(formatCtx, -1, 0, AVSEEK_FLAG_BACKWARD)
     return scanVideoLength(formatCtx, video)
 
   error "No audio or video stream found"
 
-proc setActiveStream*(container: InputContainer, index: cint) =
-  ## Tell the demuxer to discard packets for every stream except `index`, so
-  ## av_read_frame skips demuxing streams we don't decode (e.g. video while
-  ## analyzing audio). Call resetDiscards() when finished to restore the
-  ## container for callers that read every stream.
-  for i in 0 ..< container.formatContext.nb_streams.int:
-    let s = container.formatContext.streams[i]
-    s.discardLevel = (if s.index == index: AVDISCARD_DEFAULT else: AVDISCARD_ALL)
+type MediaLengths* = Table[string, AVRational]
+  ## Lengths in seconds by path, for one edit: finding one reads the file.
 
-proc resetDiscards*(container: InputContainer) =
-  for i in 0 ..< container.formatContext.nb_streams.int:
-    container.formatContext.streams[i].discardLevel = AVDISCARD_DEFAULT
+proc mediaLength*(lengths: var MediaLengths, container: InputContainer,
+    path: string): AVRational =
+  ## `container`'s length, it being the file at `path`, read once per path.
+  if path notin lengths:
+    lengths[path] = container.mediaLength()
+  lengths[path]
 
-var decodeErrors*: int
+var decodeErrors* {.threadvar.}: int ## per thread, as a job's hooks are
 
 proc noteDecodeError*(msg: string) {.raises: [].} =
   inc decodeErrors
   if decodeErrors == 1:
     warning &"{msg} (skipping packet; further decode errors are only counted)"
 
-iterator decode*(container: InputContainer, index: cint, codecCtx: ptr AVCodecContext,
-    frame: ptr AVFrame): ptr AVFrame =
-  var ret: cint
-  var packet = container.packet
+type FrameReader* = object
+  ## Decodes one stream of a container to EOF, a frame per `next`.
+  container: InputContainer
+  codecCtx: ptr AVCodecContext
+  frame*: ptr AVFrame
+  index: cint
+  levels: seq[AVDiscard]
+  receiving, flushing: bool
+
+proc initFrameReader*(container: InputContainer, index: cint,
+    codecCtx: ptr AVCodecContext, frame: ptr AVFrame): FrameReader =
   # We decode a single stream to EOF here, so let the demuxer skip every other
   # stream instead of reading packets we'd only throw away (big win when
   # analyzing audio in a high-bitrate video file).
-  container.setActiveStream(index)
-  defer: container.resetDiscards()
-  while av_read_frame(container.formatContext, packet) >= 0:
-    defer: av_packet_unref(packet)
+  FrameReader(container: container, codecCtx: codecCtx, frame: frame,
+    index: index, levels: container.setActiveStream(index))
 
-    if packet.stream_index == index:
-      ret = avcodec_send_packet(codecCtx, packet)
-      if ret < 0 and ret != AVERROR_EAGAIN:
-        noteDecodeError &"Error sending packet to decoder: {av_err2str(ret)}"
-      else:
-        while true:
-          ret = avcodec_receive_frame(codecCtx, frame)
-          if ret == AVERROR_EAGAIN or ret == AVERROR_EOF:
-            break
-          elif ret < 0:
-            noteDecodeError &"Error receiving frame from decoder: {av_err2str(ret)}"
-            break
+proc close*(r: FrameReader) =
+  r.container.restoreDiscards(r.levels)
 
-          yield frame
+proc next*(r: var FrameReader): bool =
+  ## Decode the next frame into `r.frame`; false once the stream is drained.
+  let packet = r.container.packet
+  while true:
+    if r.receiving:
+      let ret = avcodec_receive_frame(r.codecCtx, r.frame)
+      if r.flushing:
+        return ret == 0
+      if ret == 0:
+        return true
+      r.receiving = false
+      if ret != AVERROR_EAGAIN and ret != AVERROR_EOF:
+        noteDecodeError &"Error receiving frame from decoder: {av_err2str(ret)}"
+    elif av_read_frame(r.container.formatContext, packet) < 0:
+      discard avcodec_send_packet(r.codecCtx, nil)
+      r.flushing = true
+      r.receiving = true
+    else:
+      if packet.stream_index == r.index:
+        let ret = avcodec_send_packet(r.codecCtx, packet)
+        if ret < 0 and ret != AVERROR_EAGAIN:
+          noteDecodeError &"Error sending packet to decoder: {av_err2str(ret)}"
+        else:
+          r.receiving = true
+      av_packet_unref(packet)
 
-  discard avcodec_send_packet(codecCtx, nil)
-  while avcodec_receive_frame(codecCtx, frame) == 0:
+iterator decode*(container: InputContainer, index: cint, codecCtx: ptr AVCodecContext,
+    frame: ptr AVFrame): ptr AVFrame =
+  var r = initFrameReader(container, index, codecCtx, frame)
+  defer: r.close()
+  while r.next():
     yield frame
 
 iterator flushDecode*(container: InputContainer, index: cint,
@@ -406,32 +527,37 @@ iterator flushDecode*(container: InputContainer, index: cint,
   ## before sending more packets, so we never hit AVERROR(EAGAIN) on send, which would
   ## silently drop the packet.
   var ret: cint
-  var packet = container.packet
+  let packet = container.packet
   var flushed = false
 
   while true:
     ret = avcodec_receive_frame(codecCtx, frame)
     if ret == 0:
       yield frame
-      continue
-    if ret != AVERROR_EAGAIN:
-      break # AVERROR_EOF or fatal error
-
-    if flushed:
-      break
-
-    ret = av_read_frame(container.formatContext, packet)
-    if ret < 0:
-      discard avcodec_send_packet(codecCtx, nil) # signal end-of-stream
-      flushed = true
     else:
-      if packet.stream_index == index:
-        discard avcodec_send_packet(codecCtx, packet)
-      av_packet_unref(packet)
+      if ret != AVERROR_EAGAIN:
+        break # AVERROR_EOF or fatal error
+
+      if flushed:
+        break
+
+      ret = av_read_frame(container.formatContext, packet)
+      if ret < 0:
+        discard avcodec_send_packet(codecCtx, nil) # signal end-of-stream
+        flushed = true
+      else:
+        if packet.stream_index == index:
+          discard avcodec_send_packet(codecCtx, packet)
+        av_packet_unref(packet)
+
+proc startPts*(container: InputContainer, stream: ptr AVStream): int64 =
+  ## The container's start time in `stream`'s time base, which is time 0 to
+  ## the timeline. MPEG-TS, for one, starts its timestamps well past zero.
+  container.formatContext.startPts(stream)
 
 proc seek*(container: InputContainer, offset: int64, stream: ptr AVStream = nil) =
-  var flags: cint = AVSEEK_FLAG_BACKWARD
-  var streamIndex: cint = (if stream == nil: -1 else: stream.index)
+  let flags: cint = AVSEEK_FLAG_BACKWARD
+  let streamIndex: cint = (if stream == nil: -1 else: stream.index)
   if av_seek_frame(container.formatContext, streamIndex, offset, flags) < 0:
     error "Error seeking frame"
   # Callers need to call `avcodec_flush_buffers()` after.
@@ -481,9 +607,10 @@ type OutputContainer* = object
   started: bool = false
   streaming*: bool = false # consumers tail/mirror the file; writes must be append-only
 
-proc openWrite*(file: string): OutputContainer =
+proc openWrite*(file: string, format: ptr AVOutputFormat = nil): OutputContainer =
+  ## Without a `format`, FFmpeg guesses one from the extension of `file`.
   let formatCtx: ptr AVFormatContext = nil
-  discard avformat_alloc_output_context2(addr formatCtx, nil, nil, file.cstring)
+  discard avformat_alloc_output_context2(addr formatCtx, format, nil, file.cstring)
   if formatCtx == nil:
     error "Could not create output context"
 
@@ -503,6 +630,28 @@ proc openWrite*(file: string): OutputContainer =
   result.file = file
   result.formatCtx = formatCtx
   result.packet = av_packet_alloc()
+
+proc addChapter*(self: var OutputContainer, start, stop: int64,
+    timeBase: AVRational, title: string) =
+  ## A chapter of the output over [start, stop) in `timeBase`. Only before
+  ## encoding starts: the muxer writes chapters with its header.
+  let ctx = self.formatCtx
+  let chapter = cast[ptr AVChapter](av_mallocz(csize_t(sizeof(AVChapter))))
+  if chapter == nil:
+    error "Could not allocate chapter"
+  let grown = av_realloc_array(ctx.chapters, csize_t(ctx.nb_chapters + 1),
+    csize_t(sizeof(pointer)))
+  if grown == nil:
+    av_freep(addr chapter)
+    error "Could not allocate chapter"
+  ctx.chapters = cast[ptr UncheckedArray[ptr AVChapter]](grown)
+  chapter.id = int64(ctx.nb_chapters) + 1
+  chapter.time_base = timeBase
+  chapter.start = start
+  chapter.`end` = stop
+  discard av_dict_set(addr chapter.metadata, "title", title.cstring, 0)
+  ctx.chapters[ctx.nb_chapters] = chapter
+  inc ctx.nb_chapters
 
 proc addStreamFromTemplate*(self: var OutputContainer,
     streamT: ptr AVStream): ptr AVStream =
@@ -543,6 +692,61 @@ proc addStreamFromTemplate*(self: var OutputContainer,
 
   return stream
 
+# What the text subtitle encoders parse cues against: a dialogue line names
+# the Default style, and the format line gives the fields of a packet.
+const assHeader = """[Script Info]
+ScriptType: v4.00+
+PlayResX: 384
+PlayResY: 288
+ScaledBorderAndShadow: yes
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Default,Arial,16,&Hffffff,&Hffffff,&H0,&H0,0,0,0,0,100,100,0,0,1,1,0,2,10,10,10,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+"""
+
+proc addCaptionStream*(self: var OutputContainer, codecId: AVCodecID,
+    lang: Lang): (ptr AVStream, ptr AVCodecContext) =
+  ## A text subtitle stream of `codecId`, with the open encoder that
+  ## `writeCaptions` feeds cues through.
+  let format = self.formatCtx
+  let codec = avcodec_find_encoder(codecId)
+  if codec == nil:
+    error "No encoder for " & $avcodec_get_name(codecId) & " subtitles"
+  if avformat_query_codec(format.oformat, codec.id, FF_COMPLIANCE_NORMAL) == 0:
+    let formatName = if format.oformat.name != nil: $format.oformat.name else: "unknown"
+    error &"Format '{formatName}' does not support codec '{codec.name}'"
+
+  var ctx = avcodec_alloc_context3(codec)
+  if ctx == nil:
+    error "Could not allocate codec context"
+  var returned = false
+  defer: # the caller's only once it has it
+    if not returned: avcodec_free_context(addr ctx)
+  ctx.time_base = AVRational(num: 1, den: 1000)
+  # avcodec_free_context frees the header, so it must be its own allocation.
+  ctx.subtitle_header = cast[ptr uint8](av_strdup(assHeader.cstring))
+  ctx.subtitle_header_size = assHeader.len.cint
+  if (format.oformat.flags and AVFMT_GLOBALHEADER) != 0:
+    ctx.flags |= AV_CODEC_FLAG_GLOBAL_HEADER
+  if avcodec_open2(ctx, codec, nil) < 0:
+    error "Could not open encoder '" & $codec.name & "'"
+
+  let stream = avformat_new_stream(format, codec)
+  if stream == nil:
+    error "Could not allocate output stream"
+  self.streams.add stream
+  stream.time_base = ctx.time_base
+  if avcodec_parameters_from_context(stream.codecpar, ctx) < 0:
+    error "Could not set ctx parameters"
+  if $lang != "und":
+    discard av_dict_set(addr stream.metadata, "language", cstring($lang), 0)
+  returned = true
+  return (stream, ctx)
+
 proc addStream*(self: var OutputContainer, codecName: string, rate: AVRational,
     lang: Lang,
 
@@ -550,7 +754,7 @@ width: cint = 640, height: cint = 480, layout: ref AVChannelLayout = nil): (
         ptr AVStream, ptr AVCodecContext) =
   let codec = initCodec(codecName)
   if codec == nil:
-    error "Encoder not found: " & codecName
+    unknownEncoder(codecName)
   let format = self.formatCtx
 
   # Assert that this format supports the requested codec.
@@ -562,9 +766,12 @@ width: cint = 640, height: cint = 480, layout: ref AVChannelLayout = nil): (
   if stream == nil:
     error "Could not allocate new stream"
   self.streams.add stream
-  let ctx: ptr AVCodecContext = avcodec_alloc_context3(codec)
+  var ctx: ptr AVCodecContext = avcodec_alloc_context3(codec)
   if ctx == nil:
     error "Could not allocate encoder context"
+  var returned = false
+  defer: # the caller's only once it has it
+    if not returned: avcodec_free_context(addr ctx)
 
   # Some sane video defaults
   if codec.`type` == AVMEDIA_TYPE_VIDEO:
@@ -599,6 +806,7 @@ width: cint = 640, height: cint = 480, layout: ref AVChannelLayout = nil): (
     error "Could not set ctx parameters"
 
   discard av_dict_set(addr stream.metadata, "language", ($lang).cstring, 0)
+  returned = true
   return (stream, ctx)
 
 proc startEncoding*(self: var OutputContainer) =
@@ -622,7 +830,7 @@ proc startEncoding*(self: var OutputContainer) =
     let option = self.options.items[i]
     discard av_dict_set(addr options, option.key.cstring, option.value.cstring, 0)
 
-  var ret = avformat_write_header(outputCtx, addr options)
+  let ret = avformat_write_header(outputCtx, addr options)
   if ret < 0:
     error &"Write header: {av_err2str(ret)}"
 
@@ -641,7 +849,8 @@ proc open*(ctx: ptr AVCodecContext) =
   let codecName =
     if ctx.codec != nil and ctx.codec.name != nil: $ctx.codec.name
     else: "unknown"
-  let codecId = if ctx.codec != nil: ctx.codec.id else: ID_NONE
+  when defined(emscripten):
+    let codecId = if ctx.codec != nil: ctx.codec.id else: ID_NONE
   let ret = avcodec_open2(ctx, ctx.codec, nil)
   if ret < 0:
     when defined(emscripten):
@@ -709,7 +918,7 @@ iterator encode*(encoderCtx: ptr AVCodecContext, frame: ptr AVFrame,
     packet: ptr AVPacket): ptr AVPacket =
   let isFlush: bool = frame == nil
 
-  var ret = avcodec_send_frame(encoderCtx, frame)
+  let ret = avcodec_send_frame(encoderCtx, frame)
   if ret < 0:
     error &"Error sending frame to encoder: {ret}"
 
@@ -727,12 +936,11 @@ iterator encode*(encoderCtx: ptr AVCodecContext, frame: ptr AVFrame,
 
 proc close*(outputCtx: ptr AVFormatContext) =
   let ret = av_write_trailer(outputCtx)
-  if ret < 0:
-    error &"Could not finalize output (disk full?): {av_err2str(ret)}"
-
   if (outputCtx.oformat.flags and AVFMT_NOFILE) == 0:
     discard avio_closep(addr outputCtx.pb)
   avformat_free_context(outputCtx)
+  if ret < 0:
+    error &"Could not finalize output (disk full?): {av_err2str(ret)}"
 
 proc close*(self: OutputContainer) =
   if self.packet != nil:
@@ -763,6 +971,10 @@ proc initLayout*(layout: string): ref AVChannelLayout =
   new(result)
   if av_channel_layout_from_string(addr result[], layout.cstring) < 0:
     error "Invalid layout"
+  # A bare channel count ("2 channels", as WAV gives) names no speakers, and
+  # encoders like aac refuse to open without them.
+  if result.order == 0:
+    av_channel_layout_default(addr result[], result.nb_channels)
 
 proc channelNames*(layout: string): seq[string] =
   var parsed, defaulted: AVChannelLayout
@@ -802,8 +1014,12 @@ func time*(frame: ptr AVFrame, tb: AVRational): float64 =
 
 func dialogue*(assText: string): string =
   let textLen = assText.len
+  # A `{` opens an override block only when a `}` follows somewhere; knowing
+  # the last one up front avoids searching ahead from every `{`.
+  let lastClose = assText.rfind('}')
+  result = newStringOfCap(textLen) # the output is never longer than the input
   var
-    i: int64 = 0
+    i = 0
     curChar: char
     nextChar: char
     commaCount: int8 = 0
@@ -818,21 +1034,24 @@ func dialogue*(assText: string): string =
     curChar = assText[i]
     nextChar = (if i + 1 >= textLen: '\0' else: assText[i + 1])
 
-    if not state:
-      if curChar == '\\' and nextChar == 'N':
-        # `\N` is a hard line break.
-        result &= "\n"
-        i += 2
-        continue
-      if curChar == '\\' and nextChar in {'n', 'h'}:
-        # `\n` (soft break) and `\h` (non-breaking space) collapse to a space.
-        result &= " "
-        i += 2
-        continue
-      if curChar == '{' and assText.find('}', int(i) + 1) != -1:
-        state = true
-      else:
-        result &= curChar
-    elif curChar == '}':
-      state = false
-    i += 1
+    if not state and curChar == '\\' and nextChar == 'N':
+      # `\N` is a hard line break.
+      result &= "\n"
+      i += 2
+    elif not state and curChar == '\\' and nextChar in {'n', 'h'}:
+      # `\n` (soft break) and `\h` (non-breaking space) collapse to a space.
+      result &= " "
+      i += 2
+    elif not state and curChar == '\\' and nextChar in {'{', '}'}:
+      # libass reads `\{` and `\}` as literal braces, never as a block.
+      result &= nextChar
+      i += 2
+    else:
+      if not state:
+        if curChar == '{' and i < lastClose:
+          state = true
+        else:
+          result &= curChar
+      elif curChar == '}':
+        state = false
+      i += 1

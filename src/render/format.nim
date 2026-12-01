@@ -1,9 +1,8 @@
-import std/[heapqueue, options, sequtils, sets, strformat, strutils]
+import std/[algorithm, heapqueue, options, sequtils, sets, strformat, strutils]
 from std/math import round
-
-import ../[action, av, ffmpeg, license, log, media, timeline, throttle]
-import ../util/[bar, rules, rational]
-import ./[video, audio, subtitle, partialplan]
+import ../[action, av, ffmpeg, license, log, media, timeline]
+import ../util/[bar, rational, rules]
+import ./[asyncenc, audio, partialplan, subtitle, video]
 
 type Priority = object
   index: float64
@@ -96,12 +95,12 @@ proc makePartialLosslessVideo(output: var OutputContainer, tl: v3, args: mainArg
   if encoder == nil:
     return
 
-  let plan = output.partialLosslessPlan(tl, args, video, encoder.id)
-  if plan.len == 0:
+  let (spans, keyframes) = output.partialLosslessPlan(tl, args, video, encoder.id)
+  if spans.len == 0:
     return
 
   (result.stream, result.packets) =
-    makePartialLossless(output, tl, video, plan, encoder.id)
+    makePartialLossless(output, tl, video, spans, keyframes, encoder.id)
 
 proc dropUndecodableAudio*(tl: var v3, cache: MediaCache) =
   ## A timeline can name an audio stream this build has no decoder for: the
@@ -116,17 +115,17 @@ proc dropUndecodableAudio*(tl: var v3, cache: MediaCache) =
     for clip in layer:
       if clip.src == nil:
         kept.add clip
-        continue
-      let container = cache.getContainer(clip.src)
-      if clip.stream.int >= container.audio.len:
-        kept.add clip
-        continue
-      let codecId = container.audio[clip.stream.int].codecpar.codec_id
-      if canDecode(codecId):
-        kept.add clip
-      elif not reported.containsOrIncl((clip.src, clip.stream)):
-        warning &"Skipping audio stream {clip.stream}: no decoder for " &
-          $avcodec_get_name(codecId)
+      else:
+        let container = cache.getContainer(clip.src)
+        if clip.stream.int >= container.audio.len:
+          kept.add clip
+        else:
+          let codecId = container.audio[clip.stream.int].codecpar.codec_id
+          if canDecode(codecId):
+            kept.add clip
+          elif not reported.containsOrIncl((clip.src, clip.stream)):
+            warning &"Skipping audio stream {clip.stream}: no decoder for " &
+              $avcodec_get_name(codecId)
     layer = kept
 
 proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
@@ -140,18 +139,17 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
   defer:
     for i in sourceEffectCount ..< renderTl.effects.len:
       renderTl.effects[i].free()
-  var throttle = initThrottle()
   let includeVideo = not args.vn and rules.defaultVid notin [ID_NONE, ID_PNG]
   let includeAudio = not args.an and rules.defaultAud != ID_NONE
   let includeSubtitle = not args.sn and rules.defaultSub != ID_NONE
-  let renderVideo = includeVideo and renderTl.v.len > 0 and renderTl.v[0].len > 0
+  let renderVideo = includeVideo and renderTl.hasBaseVideo
   if renderVideo:
-    template limitTo(limit: SizeLimit, what: string) =
+    template limitTo(limit: SizeLimit, what, source: string) =
       let (width, height) = scaledVideoResolution(renderTl.res, video.scale)
       if not fits(width, height, limit):
         # Without a key, shrink to fit, unless the size was asked for exactly.
         if licenseKeyProvided(args) or (video.scaleSet and args.resolutionSet):
-          requireLicense(args, "render " & what & " above " & $limit)
+          requireLicense(args, "render " & what & " above " & $limit, source)
         else:
           video.scale = min(video.scale,
             fitScale(renderTl.res[0], renderTl.res[1], limit))
@@ -161,8 +159,8 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
             " (" & $w & "x" & $h & ")."
 
     if renderTl.numberOfSrc > 1:
-      limitTo(FREE_MULTI_SOURCE, "video with multiple sources")
-    limitTo(FREE_RENDER, "video")
+      limitTo(FREE_MULTI_SOURCE, "video with multiple sources", "cli-multi-src")
+    limitTo(FREE_RENDER, "video", "cli-res")
 
   var options: OutputOptions
   if args.fragmented and not args.noFragmented:
@@ -172,8 +170,12 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
       warning "Fragmented is enabled, will not apply faststart."
   elif not args.noFaststart:
     options.add("movflags", "faststart")
+  if rules.format.name == "webp":
+    # The muxer's own default plays an animation once and stops; a GIF's
+    # repeats forever.
+    options.add("loop", "0")
 
-  var output = openWrite(outputPath)
+  var output = openWrite(outputPath, rules.format)
   output.options = options
   output.streaming = args.fragmented and not args.noFragmented
 
@@ -184,9 +186,6 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
         if layer.len > 0:
           audCodec = $avcodec_get_name(resolveAudioCodec(layer, rules, cache))
           break
-      when defined(macosx):
-        if audCodec == "aac" and avcodec_find_encoder_by_name("aac_at") != nil:
-          audCodec = "aac_at"
     else:
       audCodec = audio.codec
 
@@ -195,6 +194,7 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
       if snapped != tl.sr:
         debug &"opus: snapping sample rate {tl.sr} -> {snapped}"
         tl.sr = snapped
+        renderTl.sr = snapped
 
   var vEncCtx: ptr AVCodecContext = nil
   var vOutStream: ptr AVStream = nil
@@ -220,11 +220,7 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
 
   if includeAudio and args.mixAudioStreams and tl.a.len > 0:
     # Create a single audio stream for mixed output
-    var hasAnyClips = false
-    for i in 0..<tl.a.len:
-      if tl.a[i].len > 0:
-        hasAnyClips = true
-        break
+    let hasAnyClips = tl.a.anyIt(it.len > 0)
 
     if hasAnyClips:
       let rate = AVRational(num: tl.sr, den: 1)
@@ -297,7 +293,6 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
 
   # Setup subtitle streams
   var subtitleStreams: seq[ptr AVStream] = @[]
-  var subtitleSources: seq[string] = @[]
 
   if includeSubtitle and tl.s.len > 0:
     for i in 0..<tl.s.len:
@@ -321,13 +316,21 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
 
         let srcStream = srcContainer.subtitle[streamIdx]
 
-        # Add subtitle stream to output by copying from template
+        # The layer's first clip is the template; later clips may come from
+        # other files, which the remuxer opens as it reaches them.
         let sOutStream = output.addStreamFromTemplate(srcStream)
         subtitleStreams.add(sOutStream)
-        subtitleSources.add(sourcePath)
 
         if ownsContainer:
           srcContainer.close()
+
+  # Inline captions become a text subtitle stream each.
+  var captionStreams: seq[(int, ptr AVStream, ptr AVCodecContext)]
+  if includeSubtitle:
+    for i, track in tl.c:
+      if track.cues.len > 0:
+        let (stream, ctx) = output.addCaptionStream(rules.defaultSub, track.lang)
+        captionStreams.add (i, stream, ctx)
 
   var imageStreams: seq[(ptr AVStream, ptr AVPacket)] = @[]
   var imageSourceCtx: ptr AVFormatContext = nil
@@ -382,6 +385,18 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
           discard av_dict_copy(addr outStrm.metadata, strm.metadata, 0)
         imageStreams.add((outStrm, addr strm.attached_pic))
 
+  if not args.noChapters:
+    # A named marker starts a chapter that runs for its span or, being a
+    # point, up to the next chapter: players expect chapters end to end.
+    var named = tl.markers.filterIt(it.name != "")
+    named.sort(proc (a, b: Marker): int = cmp(a.start, b.start))
+    for i, m in named:
+      let stop =
+        if m.dur > 0: m.start + m.dur
+        elif i + 1 < named.len: named[i + 1].start
+        else: tl.len
+      output.addChapter(m.start, max(m.start, stop), av_inv_q(tl.tb), m.name)
+
   output.startEncoding()
 
   var title = &"({output.formatCtx.oformat.name}) "
@@ -398,6 +413,9 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
     let name = $sStream.name()
     if name != "":
       encoderTitles.add (if noColor: name else: &"\e[93m{name}")
+  for (_, _, ctx) in captionStreams:
+    let name = ctx.codec.canonicalName
+    encoderTitles.add (if noColor: name else: &"\e[93m{name}")
 
   if noColor:
     title &= encoderTitles.join("+")
@@ -405,11 +423,43 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
     title &= encoderTitles.join("\e[0m+") & "\e[0m"
   bar.start(tl.len.float64, title)
 
+  # Priority queue for ordered frames by time_base.
+  var frameQueue = initHeapQueue[Priority]()
+  defer: # packets an error left waiting; the loop empties it otherwise
+    while frameQueue.len > 0:
+      var item = frameQueue.pop()
+      if item.packet != nil:
+        av_packet_free(addr item.packet)
+
+  # Each audio stream encodes on a thread of its own, beside the video and the
+  # other streams, fed ahead of the video so it has work while the video does.
+  # Its packets wait in `frameQueue` for their turn, as frames do, so the muxer
+  # gets everything in the same order. PCM is only a copy, not worth a thread.
+  # The web build encodes inline: its threads come from a fixed pool.
+  var asyncAudio = newSeq[AsyncEncoder](audioEncoders.len)
+  var audioDone = newSeq[bool](audioEncoders.len) # every frame was sent
+  var audioSent = newSeq[int64](audioEncoders.len) # the last one's index
+  let asyncAhead = int64(round(60.0 * tl.tb.float64)) # one minute
+  when not defined(emscripten):
+    defer: # before the encoders are freed
+      for e in asyncAudio: e.close()
+    for i, aEncCtx in audioEncoders:
+      if not ($aEncCtx.codec.name).startsWith("pcm_"):
+        asyncAudio[i] = newAsyncEncoder(aEncCtx, depth = 64)
+
+  template queueAudioPacket(i: int, pkt: ptr AVPacket) =
+    let encCtx = audioEncoders[i]
+    pkt.stream_index = audioStreams[i].index
+    pkt.time_base = encCtx.time_base
+    # Unrounded: the heap doesn't keep equal indices in order, and a stream's
+    # packets must reach the muxer in theirs.
+    let at = (if pkt.pts != AV_NOPTS_VALUE: pkt.pts else: pkt.dts)
+    frameQueue.push(Priority(index: float(at) * float(encCtx.time_base) *
+      float(tl.tb), packet: pkt, stream: audioStreams[i]))
+
   var shouldGetAudio: seq[bool] = newSeq[bool](audioFrameIters.len)
   const MAX_AUDIO_AHEAD = 30 # In timebase, how far audio can be ahead of video.
 
-  # Priority queue for ordered frames by time_base.
-  var frameQueue = initHeapQueue[Priority]()
   var earliestVideoIndex = none(int64)
   var latestAudioIndices: seq[float64] = @[]
   for i in 0..<audioFrameIters.len:
@@ -426,6 +476,8 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
         shouldGetAudio[i] = true
     else:
       for i in 0..<shouldGetAudio.len:
+        if asyncAudio[i] != nil:
+          continue # paced by its own feed
         for item in frameQueue:
           if item.stream == audioStreams[i]:
             latestAudioIndices[i] = max(latestAudioIndices[i], item.index.float64)
@@ -454,7 +506,30 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
             stream: vOutStream))
 
     for i in 0..<audioFrameIters.len:
-      if finished(audioFrameIters[i]):
+      if asyncAudio[i] != nil:
+        audioFrames[i] = nil
+        let e = asyncAudio[i]
+        let videoDone = videoFrame == nil and videoPacket == nil
+        let videoAt = earliestVideoIndex.get(0)
+        let limit = videoAt + asyncAhead
+        # Never wait on it while the video has work, unless the video is ahead:
+        # the muxer holds all of the video that the audio hasn't reached. After,
+        # one frame a pass, to collect packets in between.
+        while not audioDone[i] and (videoDone or audioSent[i] < videoAt or
+            (e.hasRoom and audioSent[i] <= limit)):
+          let (f, _) = (if finished(audioFrameIters[i]): (nil, 0'i64)
+                        else: audioFrameIters[i]())
+          if f == nil:
+            audioDone[i] = true
+            break
+          audioSent[i] = int64(round(f.time(audioEncoders[i].time_base) * tl.tb))
+          e.send(f) # it frees the frame
+          if videoDone:
+            index = max(index, audioSent[i])
+            break
+        for pkt in e.ready():
+          queueAudioPacket(i, pkt)
+      elif finished(audioFrameIters[i]):
         audioFrames[i] = nil
       elif shouldGetAudio[i]:
         (audioFrames[i], _) = audioFrameIters[i]()
@@ -465,13 +540,22 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
           index = max(index, audioIndex)
 
     # Break if no more frames
-    var hasFrames = videoFrame != nil or videoPacket != nil
-    for audioFrame in audioFrames:
-      if audioFrame != nil:
+    var hasFrames = videoFrame != nil or videoPacket != nil or
+      audioFrames.anyIt(it != nil)
+    for i, e in asyncAudio:
+      if e != nil and not audioDone[i]:
         hasFrames = true
-        break
     if not hasFrames:
-      break
+      # The threaded encoders' last packets, then everything still queued.
+      var flushing = false
+      for i, e in asyncAudio:
+        if e != nil and not e.flushed:
+          for pkt in e.flush():
+            queueAudioPacket(i, pkt)
+          flushing = true
+      if not flushing:
+        break
+      index = int64.high
 
     # Add audio frames to queue
     for i in 0..<audioFrameIters.len:
@@ -487,10 +571,10 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
       let outputStream = item.stream
       if item.packet != nil:
         let packet = item.packet
-        if packet.pts != AV_NOPTS_VALUE:
+        if packet.pts != AV_NOPTS_VALUE and
+            (outputStream == vOutStream or vOutStream == nil):
           let time = float(packet.pts) * float(packet.time_base)
           bar.tick(round(time * tl.tb))
-          throttle.checkpoint(time)
         output.mux(packet[])
         var ownedPacket = packet
         av_packet_free(addr ownedPacket)
@@ -515,7 +599,6 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
           let time = frame.time(encCtx.time_base)
           if time != -1.0:
             bar.tick(round(time * tl.tb))
-            throttle.checkpoint(time)
         output.mux(outPacket[])
         av_packet_unref(outPacket)
 
@@ -536,11 +619,12 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
       av_packet_unref(outPacket)
 
   for i, aEncCtx in audioEncoders:
-    for outPacket in aEncCtx.encode(nil, outPacket):
-      outPacket.stream_index = audioStreams[i].index
-      av_packet_rescale_ts(outPacket, aEncCtx.time_base, audioStreams[i].time_base)
-      output.mux(outPacket[])
-      av_packet_unref(outPacket)
+    if asyncAudio[i] == nil: # otherwise it was already flushed above
+      for outPacket in aEncCtx.encode(nil, outPacket):
+        outPacket.stream_index = audioStreams[i].index
+        av_packet_rescale_ts(outPacket, aEncCtx.time_base, audioStreams[i].time_base)
+        output.mux(outPacket[])
+        av_packet_unref(outPacket)
 
   # Copy embedded images
   for (outStream, cachedPkt) in imageStreams:
@@ -553,9 +637,11 @@ proc makeMedia*(args: mainArgs, inputVideo: VideoSettings, audio: AudioSettings,
   # Process subtitle streams
   if includeSubtitle:
     for i in 0..<subtitleStreams.len:
-      let layer = tl.s[i]
-      let sourcePath = subtitleSources[i]
-      let outputStream = subtitleStreams[i]
-      remuxSubtitles(sourcePath, layer, outputStream, output, tl.tb)
+      remuxSubtitles(tl.s[i], tl.effects, subtitleStreams[i], output, tl.tb)
+    for (i, stream, ctx) in captionStreams:
+      writeCaptions(tl.c[i], ctx, stream, output, tl.tb)
+  for (_, _, ctx) in captionStreams:
+    var encoder = ctx
+    avcodec_free_context(addr encoder)
 
   output.close()

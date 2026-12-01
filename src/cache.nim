@@ -1,10 +1,7 @@
 import std/[algorithm, options, os, streams, strformat, strutils, times]
-
 import ./[about, ffmpeg, log]
-import ./util/[fun, rational]
-import ./lib/dnorm16
-
-import nimcrypto/sha
+import ./lib/[dnorm16, paths, sha]
+import ./util/[abspath, rational]
 
 type CacheCodec = enum
   ccFloat32 = 0'u8 # raw float32
@@ -22,10 +19,12 @@ proc procTag(path: AbsPath, tb: AVRational, kind, args: string): string =
   let mtime = info.lastWriteTime
   let key = &"{$path}:{mtime.toUnix():x}.{mtime.nanosecond:x}:" &
     &"{info.size:x}:{tb}:{args}"
-  var ctx: sha1
-  ctx.init()
+  var ctx = initSha1()
   ctx.update(key)
-  return ($ctx.finish())[0..<16].toLowerAscii() & kind
+  let digest = ctx.finish()
+  for i in 0 ..< 8:
+    result.add toHex(digest[i], 2)
+  result = result.toLowerAscii() & kind
 
 # Levels are cached in their in-memory form (Unorm16 / Snorm16 / float32) and
 # blasted to/from disk in bulk. A leading codec byte makes each file self-
@@ -33,12 +32,26 @@ proc procTag(path: AbsPath, tb: AVRational, kind, args: string): string =
 # is simply recomputed rather than misread.
 proc saveCache[T](filename: string, data: seq[T]) =
   let fs = newFileStream(filename, fmWrite)
-  defer: fs.close()
+  if fs == nil:
+    raise newException(IOError, "cannot open " & filename)
 
-  fs.write(uint8(codecOf(T)))
-  fs.write(data.len.int32)
-  if data.len > 0:
-    fs.writeData(unsafeAddr data[0], data.len * sizeof(T))
+  try:
+    fs.write(uint8(codecOf(T)))
+    fs.write(data.len.int32)
+    if data.len > 0:
+      fs.writeData(addr data[0], data.len * sizeof(T))
+    fs.close()
+    # close ignores fclose's result, so the last buffered chunk can be lost
+    # to a full disk without an error; only the size shows it.
+    if getFileSize(filename) != 5 + data.len * sizeof(T):
+      raise newException(IOError, "short write")
+  except CatchableError:
+    fs.close() # a no-op if already closed
+    # Only a file this call opened: a failed open may be another run's entry.
+    # A partial one would only fail to load later.
+    try: removeFile(filename)
+    except OSError: discard
+    raise
 
 proc loadCache[T](filename: string): seq[T] =
   var f: File
@@ -66,7 +79,7 @@ proc loadCache[T](filename: string): seq[T] =
 
 # Non-generic so `version` (referenced via the `&` macro) binds; it won't
 # inside a generic proc body.
-proc cacheDir(): string = getTempDir() / &"ae-{version}"
+proc cacheDir(): string {.inline.} = getTempDir() / &"ae-{version}"
 proc cacheFilePath(path: AbsPath, tb: AVRational, kind, args: string): string =
   cacheDir() / &"{procTag(path, tb, kind, args)}.bin"
 
@@ -114,9 +127,10 @@ proc writeCache*[T](data: seq[T], tb: AVRational, path, kind, args: string) =
   except OSError:
     discard
 
+  # The cache is optional: a failed write costs only the next run's analysis.
   try:
     saveCache(cacheFilePath(path.absPath, tb, kind, args), data)
-  except Exception as e:
-    error &"Cache write failed: {e.msg}"
+  except CatchableError as e:
+    warning &"Cache write failed: {e.msg}"
 
   pruneCache(workdir)

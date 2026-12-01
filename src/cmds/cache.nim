@@ -1,20 +1,9 @@
 import std/[os, strformat, strutils, terminal]
-
 import ../[about, cli, log]
-import ../util/fun
+import ../lib/[paths, text]
 import ./help
 
 assertArgumentOptions(cacheOptions, {})
-
-func formatBytes(intSize: BiggestInt): (string, string) =
-  if intSize < 1024:
-    return ($intSize, "B")
-  var size = intSize.float / 1024.0
-  for unit in ["KiB", "MiB", "GiB", "TiB"]:
-    if size < 1024.0:
-      return (&"{size:.2f}", unit)
-    size = size / 1024.0
-  return (&"{size:.2f}", "PiB")
 
 
 proc main*(args: seq[string]) =
@@ -26,7 +15,7 @@ proc main*(args: seq[string]) =
 
   if positionals.len > 0 and positionals[0] in ["clean", "clear"]:
     try: removeDir cacheDir
-    except: discard
+    except OSError as e: error &"Could not clear the cache: {e.msg}"
     return
 
   var totalSize: BiggestInt = 0
@@ -35,20 +24,19 @@ proc main*(args: seq[string]) =
       if kind == pcFile:
         let (_, key, ext) = agSplitFile(path)
         # Only .bin files with the 16-char hash prefix are cache entries.
-        if ext != ".bin" or key.len < 16:
-          continue
-        let size = getFileSize(path)
-        totalSize += size
-        let (sizeNum, sizeUnit) = formatBytes(size)
+        if ext == ".bin" and key.len >= 16:
+          let size = getFileSize(path)
+          totalSize += size
+          let (sizeNum, sizeUnit) = formatBytes(size)
 
-        let hashPart = key[0 ..< 16]
-        let restPart = key[16 .. ^1]
+          let hashPart = key[0 ..< 16]
+          let restPart = key[16 .. ^1]
 
-        stdout.styledWrite(fgYellow, "entry: ")
-        stdout.write "\e[90m", hashPart, "\e[0m"
-        stdout.styledWriteLine(restPart, "  ", fgYellow, "size: ", fgGreen, sizeNum,
-            fgBlue, sizeUnit, resetStyle)
-  except:
+          stdout.styledWrite(fgYellow, "entry: ")
+          stdout.write "\e[90m", hashPart, "\e[0m"
+          stdout.styledWriteLine(restPart, "  ", fgYellow, "size: ", fgGreen, sizeNum,
+              fgBlue, sizeUnit, resetStyle)
+  except OSError, IOError:
     discard
 
   if totalSize == 0:

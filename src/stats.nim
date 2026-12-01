@@ -1,16 +1,15 @@
-import std/[sets, strutils, strformat]
+import std/[sets, strformat, strutils, tables]
 from std/math import round
-
 import ./[action, av, ffmpeg, log, timeline]
-import ./util/[fun, rational]
-import ./lib/cliputil
+import ./lib/[cliputil, clock]
+import ./util/rational
 import ./vendor/csort/csort
 
 type f64 = float64
 
 func timeFrame[T: int64 | f64](title: string, ticks: T, tb: f64,
     per: string = ""): string =
-  let tc = toTimecode(ticks.f64 / tb, Code.ass)
+  let tc = toTimecode(ticks.f64 / tb, ass)
   let tp = (if tc.startsWith("-"): 9 else: 10)
   let tcp = (if tc.startsWith("-"): 12 else: 11)
   let endStr = (if per == "": "" else: " " & alignLeft(per, 7))
@@ -67,14 +66,20 @@ func allCuts(tl: v3, inLen: int64): seq[int64] =
   cutLengths(clipSpans, inLen)
 
 
-proc preview*(tl: var v3) =
+proc preview*(tl: var v3, lengths: MediaLengths) =
+  ## `lengths` are those the edit already found, which spares reading those
+  ## sources again.
   conwrite ""
 
   var inputLength: int64 = 0
   for src in tl.uniqueSources:
-    let container = (try: av.open(src[]) except IOError as e: error e.msg)
-    defer: container.close()
-    let mediaLength: AVRational = container.mediaLength()
+    var mediaLength: AVRational
+    if src[] in lengths:
+      mediaLength = lengths[src[]]
+    else:
+      let container = (try: av.open(src[]) except IOError as e: error e.msg)
+      defer: container.close()
+      mediaLength = container.mediaLength()
     inputLength += round((mediaLength * tl.tb).f64).int64
 
   let outputLength = tl.len

@@ -1,13 +1,9 @@
 import std/[options, strformat, strutils]
-
-import ../util/rational
-import ../lib/dnorm16
 import ../[av, cache, cli, editparse, ffmpeg, log]
 import ../analyze/[audio, blackdetect, motion, subtitle]
-import ../lib/audioutil
+import ../lib/[audioutil, dnorm16, tinyre]
+import ../util/rational
 import ./help
-
-import ../vendor/tinyre/tinyre
 
 proc parseUnitFloat(name, value: string): float32 =
   let f = (
@@ -155,7 +151,7 @@ proc openLevels(inputFile: string, m: EditMethod, tb: AVRational): LevelsJob =
     of ekMotion: &"{userStream},{m.width},{m.blur},{result.rect}"
     else: ""
 
-proc close(job: var LevelsJob) = job.container.close()
+proc close(job: var LevelsJob) {.inline.} = job.container.close()
 
 proc computeLevels(job: var LevelsJob): tuple[data: seq[Unorm16], decodeErrors: int] =
   ## Levels for audio, motion and blackdetect, via the analysis cache. The
@@ -237,7 +233,7 @@ proc main*(strArgs: seq[string]) =
     expecting = coNone
 
   if expecting != coNone:
-    error &"--{expecting} needs argument."
+    error &"{expectingKey} needs argument."
 
   if display notin ["float", "d16"]:
     error &"Unknown display format: {display}"
@@ -278,13 +274,16 @@ proc main*(strArgs: seq[string]) =
     if ret != -1:
       error &"Subtitle stream out of range: {ret}"
     for value in values:
-      echo (if value: "1" else: "0")
+      stdout.write(if value: "1\n" else: "0\n")
+    stdout.flushFile()
     return
 
   let (data, errs) = computeLevels(job)
   for u in data:
-    if display == "d16": echo uint16(u) else: echo u
-  echo ""
+    if display == "d16": stdout.write($uint16(u), "\n")
+    else: stdout.write($u, "\n")
+  stdout.write("\n")
+  stdout.flushFile()
 
   if errs > 0:
     error &"Could not decode {errs} packet(s); levels are incomplete."

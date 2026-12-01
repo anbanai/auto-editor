@@ -1,10 +1,8 @@
 import std/[math, options, os, sequtils, strformat, strutils]
 import ./[av, editexpr, editlexer, editparse, ffmpeg, log]
 import ./analyze/[audio, blackdetect, motion, subtitle]
-import ./lib/[audioutil, dnorm16]
-import ./util/[bar, fun, rational]
-
-import ./vendor/tinyre/tinyre
+import ./lib/[audioutil, dnorm16, suggest, tinyre, wordre]
+import ./util/[bar, parse, rational]
 
 type
   NormSymbol = enum
@@ -18,6 +16,9 @@ func normSymbol(expr: Expr, text: string): NormSymbol =
   if expr.symbolEquals(text, "ebu"): nsEbu
   elif expr.symbolEquals(text, "peak"): nsPeak
   else: nsUnknown
+
+const editSymbolNames = ["or", "and", "xor", "not", "audio", "motion",
+  "blackdetect", "subtitle", "regex", "word", "none", "all"]
 
 func editSymbol(expr: Expr, text: string): EditSymbol =
   if expr.numberEquals(text, "0"): esZero
@@ -105,9 +106,9 @@ proc parseBool(val: string): bool =
   error "Invalid boolean (expected true or false): " & val
 
 proc checkedArgs(expressions: openArray[Expr], text: string,
-    argOrder: openArray[string]): seq[BoundEditArg] =
+    argOrder: openArray[string], name: string): seq[BoundEditArg] =
   try:
-    bindEditArgs(expressions, text, argOrder)
+    bindEditArgs(expressions, text, argOrder, name)
   except ValueError as e:
     error e.msg
 
@@ -154,7 +155,7 @@ proc parseNorm*(norm: string): Norm =
           lra: float32 = 7.0
           tp: float32 = -2.0
           gain: float32 = 0.0
-        for (argPos, val) in checkedArgs(node[1 ..< node.len], text, argOrder):
+        for (argPos, val) in checkedArgs(node[1 ..< node.len], text, argOrder, "ebu"):
           case argPos:
           of 0: i = parseFloatInRange(val, -70.0, 5.0)
           of 1: lra = parseFloatInRange(val, 1.0, 50.0)
@@ -166,7 +167,7 @@ proc parseNorm*(norm: string): Norm =
       of nsPeak:
         let argOrder = @["t"]
         var t: float32 = -8.0
-        for (argPos, val) in checkedArgs(node[1 ..< node.len], text, argOrder):
+        for (argPos, val) in checkedArgs(node[1 ..< node.len], text, argOrder, "peak"):
           case argPos:
           of 0: t = parseFloatInRange(val, -99.0, 0.0)
           else: error "Too many args"
@@ -300,7 +301,8 @@ proc parseEdit*(source: string, filename = "--edit"): EditExpr =
     of esNone: return edit(noneMethod())
     of esAll: return edit(allMethod())
     else:
-      error &"Unknown function: {text[node[0].`from` ..< node[0].to]}"
+      let name = text[node[0].`from` ..< node[0].to]
+      error &"Unknown function: {name}{didYouMean(name, editSymbolNames)}"
 
   var lexer = initLexer(filename, source)
   var parser: Parser
@@ -317,24 +319,28 @@ proc parseEdit*(source: string, filename = "--edit"): EditExpr =
     error "Should never happen"
   toExpr(expr, parser.lexer.sourceText)
 
+proc frameCount(lengths: var MediaLengths, container: InputContainer,
+    input: string, tb: AVRational): int =
+  round((lengths.mediaLength(container, input) * tb).float64).int
+
 proc evalEdit(e: EditExpr, container: InputContainer, input: string,
-    tb: AVRational, bar: Bar): seq[bool] =
+    tb: AVRational, bar: Bar, lengths: var MediaLengths): seq[bool] =
   ## Which frames of `input` at `tb` `e` marks active.
   case e.op
   of eoOr:
-    result = evalEdit(e.operands[0], container, input, tb, bar)
+    result = evalEdit(e.operands[0], container, input, tb, bar, lengths)
     for i in 1 ..< e.operands.len:
-      result = result or evalEdit(e.operands[i], container, input, tb, bar)
+      result = result or evalEdit(e.operands[i], container, input, tb, bar, lengths)
   of eoAnd:
-    result = evalEdit(e.operands[0], container, input, tb, bar)
+    result = evalEdit(e.operands[0], container, input, tb, bar, lengths)
     for i in 1 ..< e.operands.len:
-      result = result and evalEdit(e.operands[i], container, input, tb, bar)
+      result = result and evalEdit(e.operands[i], container, input, tb, bar, lengths)
   of eoXor:
-    result = evalEdit(e.operands[0], container, input, tb, bar)
+    result = evalEdit(e.operands[0], container, input, tb, bar, lengths)
     for i in 1 ..< e.operands.len:
-      result = result xor evalEdit(e.operands[i], container, input, tb, bar)
+      result = result xor evalEdit(e.operands[i], container, input, tb, bar, lengths)
   of eoNot:
-    return not evalEdit(e.operands[0], container, input, tb, bar)
+    return not evalEdit(e.operands[0], container, input, tb, bar, lengths)
   of eoMethod:
     let m = e.m
     case m.kind
@@ -343,6 +349,11 @@ proc evalEdit(e: EditExpr, container: InputContainer, input: string,
         let audioStream = container.audio[i]
         resolveAudioChannelOrDefault(addr audioStream.codecpar.ch_layout, m.channel)
 
+      if container.audio.len == 0:
+        # A file with no audio, like a still image, is as quiet as silent
+        # footage, so it follows the same cut or keep rules.
+        debug &"audio: {input} has no audio stream, treating it as silent"
+        return newSeq[bool](lengths.frameCount(container, input, tb))
       if m.stream == -1:
         var matched = false
         var undecodable = 0
@@ -354,12 +365,12 @@ proc evalEdit(e: EditExpr, container: InputContainer, input: string,
             # can read, like the `apac` one in iPhone Spatial Audio files.
             debug &"audio: skipping stream {i}, no decoder for " &
               $avcodec_get_name(codecId)
-            continue
-          let channelIndex = streamChannel(i)
-          if channelIndex >= -1:
-            result.orWithThreshold(
-              audio(bar, container, input, tb, i.int16, channelIndex), m.threshold)
-            matched = true
+          else:
+            let channelIndex = streamChannel(i)
+            if channelIndex >= -1:
+              result.orWithThreshold(
+                audio(bar, container, input, tb, i.int16, channelIndex), m.threshold)
+              matched = true
         if not matched:
           if undecodable > 0 and undecodable == container.audio.len:
             error "audio: no audio stream in this file can be decoded."
@@ -382,12 +393,9 @@ proc evalEdit(e: EditExpr, container: InputContainer, input: string,
         m.stream.int16, m.pixelBlack), m.threshold)
     of ekSubtitle, ekWord:
       let name = if m.kind == ekWord: "word" else: "regex"
-      var flags: set[ReFlag]
-      if m.kind == ekSubtitle: flags.incl reUtf8
-      if m.ignoreCase: flags.incl reIgnoreCase
       let regexPattern =
-        if m.kind == ekWord: re("\\b" & escapeRe(m.pattern) & "\\b", flags)
-        else: re(m.pattern, flags)
+        if m.kind == ekWord: wordRe(m.pattern, m.ignoreCase)
+        else: re(m.pattern, (if m.ignoreCase: {reUtf8, reIgnoreCase} else: {reUtf8}))
       let stream = m.stream.int16
       let (ret, val) = subtitle(container, tb, regexPattern, stream)
       if ret != -1:
@@ -403,16 +411,15 @@ proc evalEdit(e: EditExpr, container: InputContainer, input: string,
         return val2
       return val
     of ekNone:
-      let length = mediaLength(container)
-      let tbLength = (round((length * tb).float64)).int
-      return newSeqWith(tbLength, true)
+      return newSeqWith(lengths.frameCount(container, input, tb), true)
     of ekAll:
-      return @[]
+      return newSeq[bool](lengths.frameCount(container, input, tb))
 
 proc interpretEdit*(args: mainArgs, container: InputContainer, input: string,
-    tb: AVRational, bar: Bar): seq[uint8] =
+    tb: AVRational, bar: Bar, lengths: var MediaLengths): seq[uint8] =
+  ## `lengths` takes the input's length if the edit had to find it.
   # Label 1: the default `--edit` method. Maps the boolean mask onto 0/1.
-  let base = evalEdit(args.edit, container, input, tb, bar)
+  let base = evalEdit(args.edit, container, input, tb, bar, lengths)
   result = newSeq[uint8](base.len)
   for i in 0 ..< base.len:
     if base[i]:
@@ -422,10 +429,15 @@ proc interpretEdit*(args: mainArgs, container: InputContainer, input: string,
   # be longer than the running result (e.g. differing stream lengths); extend
   # with 0 (silent) so the merge covers every sample.
   for le in args.labeledEdits:
-    let mask = evalEdit(le.expr, container, input, tb, bar)
+    let mask = evalEdit(le.expr, container, input, tb, bar, lengths)
     if mask.len > result.len:
       result.setLen(mask.len)
     let lbl = uint8(le.label)
     for i in 0 ..< mask.len:
       if mask[i] and lbl > result[i]:
         result[i] = lbl
+
+proc interpretEdit*(args: mainArgs, container: InputContainer, input: string,
+    tb: AVRational, bar: Bar): seq[uint8] =
+  var lengths: MediaLengths
+  interpretEdit(args, container, input, tb, bar, lengths)

@@ -77,10 +77,14 @@ proc createFilterGraph(timeBase: AVRational, pixFmtName: string,
 
   if filterGraph == nil:
     error "Could not allocate filter graph"
+  # The frame-threaded decoder already uses every core on camera footage, so
+  # filter slice threads only add contention and handoff overhead.
+  filterGraph.nb_threads = 1
 
   # Create buffer source with proper arguments
   let bufferArgs = cstring(
-    &"video_size={width}x{height}:pix_fmt={pixFmtName}:time_base={timeBase.num}/{timeBase.den}:pixel_aspect=1/1"
+    &"video_size={width}x{height}:pix_fmt={pixFmtName}:" &
+      &"time_base={timeBase.num}/{timeBase.den}:pixel_aspect=1/1"
   )
 
   var ret = avfilter_graph_create_filter(addr bufferSrc,
@@ -201,51 +205,56 @@ iterator videoPipeline*(processor: VideoProcessor, filter: string,
     if filterGraph != nil:
       avfilter_graph_free(addr filterGraph)
 
-  while av_read_frame(processor.formatCtx, packet) >= 0:
-    defer: av_packet_unref(packet)
+  # A packet's frames are received until the decoder wants more or the
+  # filter holds a frame back; then the next packet is read.
+  var receiving, flushing = false
+  while true:
+    if flushing:
+      if avcodec_receive_frame(processor.codecCtx, frame) < 0:
+        break
+      frame.pts = bestPts(frame)
+      if frame.pts == AV_NOPTS_VALUE:
+        continue
+      prepareFrame()
+      if av_buffersrc_write_frame(bufferSrc, frame) < 0 or
+          av_buffersink_get_frame(bufferSink, filteredFrame) < 0:
+        continue
+    elif receiving:
+      ret = avcodec_receive_frame(processor.codecCtx, frame)
+      if ret == AVERROR_EAGAIN or ret == AVERROR_EOF:
+        receiving = false
+        continue
+      elif ret < 0:
+        noteDecodeError &"Error receiving frame from decoder: {av_err2str(ret)}"
+        receiving = false
+        continue
 
-    if packet.stream_index == processor.videoIndex:
-      ret = avcodec_send_packet(processor.codecCtx, packet)
-      if ret < 0 and ret != AVERROR_EAGAIN:
-        noteDecodeError &"Error sending packet to decoder: {av_err2str(ret)}"
-        ret = AVERROR_EAGAIN
+      frame.pts = bestPts(frame)
+      if frame.pts == AV_NOPTS_VALUE:
+        continue
 
-      while ret >= 0:
-        ret = avcodec_receive_frame(processor.codecCtx, frame)
-        if ret == AVERROR_EAGAIN or ret == AVERROR_EOF:
-          break
-        elif ret < 0:
-          noteDecodeError &"Error receiving frame from decoder: {av_err2str(ret)}"
-          break
+      prepareFrame()
+      if av_buffersrc_write_frame(bufferSrc, frame) < 0:
+        error "Error adding frame to filter"
 
-        frame.pts = bestPts(frame)
-        if frame.pts == AV_NOPTS_VALUE:
-          continue
-
-        prepareFrame()
-        if av_buffersrc_write_frame(bufferSrc, frame) < 0:
-          error "Error adding frame to filter"
-
-        ret = av_buffersink_get_frame(bufferSink, filteredFrame)
-        if ret < 0:
-          continue
-
-        yield filteredFrame
-        av_frame_unref(filteredFrame)
-
-  discard avcodec_send_packet(processor.codecCtx, nil)
-  while avcodec_receive_frame(processor.codecCtx, frame) >= 0:
-    frame.pts = bestPts(frame)
-    if frame.pts == AV_NOPTS_VALUE:
+      if av_buffersink_get_frame(bufferSink, filteredFrame) < 0:
+        receiving = false
+        continue
+    else:
+      if av_read_frame(processor.formatCtx, packet) < 0:
+        discard avcodec_send_packet(processor.codecCtx, nil)
+        flushing = true
+        continue
+      if packet.stream_index == processor.videoIndex:
+        ret = avcodec_send_packet(processor.codecCtx, packet)
+        if ret < 0 and ret != AVERROR_EAGAIN:
+          noteDecodeError &"Error sending packet to decoder: {av_err2str(ret)}"
+        receiving = ret >= 0
+      av_packet_unref(packet)
       continue
 
-    prepareFrame()
-    ret = av_buffersrc_write_frame(bufferSrc, frame)
-    if ret >= 0:
-      ret = av_buffersink_get_frame(bufferSink, filteredFrame)
-      if ret >= 0:
-        yield filteredFrame
-        av_frame_unref(filteredFrame)
+    yield filteredFrame
+    av_frame_unref(filteredFrame)
 
 iterator motionness*(processor: var VideoProcessor, width, blur: int32,
     rect: Unorm24x4): Unorm16 =
@@ -268,7 +277,10 @@ iterator motionness*(processor: var VideoProcessor, width, blur: int32,
     if currentFrame != nil:
       dealloc(currentFrame)
 
-  let filter = &"scale={width}:-1,format=gray,gblur=sigma={blur}"
+  # gblur still runs every pass at sigma 0, so leave it out.
+  let filter =
+    if blur == 0: &"scale={width}:-1,format=gray"
+    else: &"scale={width}:-1,format=gray,gblur=sigma={blur}"
   let crop =
     if x != 0.0 or y != 0.0 or w != 1.0 or h != 1.0:
       # Crop before scaling so the analyzed region gets the full `width` resolution.
@@ -287,9 +299,10 @@ iterator motionness*(processor: var VideoProcessor, width, blur: int32,
       (cx and hmask, cy and vmask, max(cw and hmask, 1), max(ch and vmask, 1))
     else:
       (0.cint, 0.cint, 0.cint, 0.cint)
+  let videoStream = processor.formatCtx.streams[processor.videoIndex]
+  let startPts = processor.formatCtx.startPts(videoStream)
   for filteredFrame in processor.videoPipeline(filter, crop):
-    let frameTime = (filteredFrame.pts * processor.formatCtx.streams[
-        processor.videoIndex].time_base).float64
+    let frameTime = ((filteredFrame.pts - startPts) * videoStream.time_base).float64
     let index = round(frameTime * processor.tb.float64).int64
 
     let pixels = filteredFrame.width.int * filteredFrame.height.int
@@ -329,7 +342,7 @@ iterator motionness*(processor: var VideoProcessor, width, blur: int32,
     prevIndex = index
 
 proc motion*(bar: Bar, container: InputContainer, path: string, tb: AVRational,
-  stream, width, blur: int32, rect: Unorm24x4): seq[Unorm16] =
+    stream, width, blur: int32, rect: Unorm24x4): seq[Unorm16] =
   let cacheArgs = &"{stream},{width},{blur},{rect}"
   if not noCache:
     let cacheData = readCache[Unorm16](path, tb, "motion", cacheArgs)

@@ -1,24 +1,21 @@
 import std/[options, os, parseutils, sequtils, strformat, strutils]
-when not defined(emscripten):
+import ./[about, action, cli, conductor, edit, ffmpeg, license, log]
+import ./cmds/[cache, desc, info, levels, subdump, whisper]
+import ./lib/[audioutil, escape, paths, suggest, term, text, tinyre]
+import ./render/burnsubs
+import ./util/[color, parse, rational, timecode]
+from ./av import codecAlias
+when defined(emscripten):
+  import ./av
+else:
   import std/osproc
+  import ./cmds/completion
   import ./media
   when defined(macosx) or defined(windows) or defined(linux):
     import std/tempfiles
     import ./[mic, wavutil]
-  import cmds/completion
-
-when not defined(windows) and not defined(emscripten):
-  import std/posix_utils
-
-import ./[about, action, cli, conductor, edit, ffmpeg, license, log]
-import render/burnsubs
-import ./lib/escape
-when defined(emscripten):
-  import ./av
-import cmds/[info, desc, cache, levels, subdump, whisper]
-import util/[color, fun, term, rational, suggest]
-
-import vendor/tinyre/tinyre
+  when not defined(windows):
+    import std/posix_utils
 
 var micCaptureActive = false
 var stopMicCapture = false
@@ -53,75 +50,93 @@ proc printHelp() {.noreturn.} =
   var first = true
 
   for opt in mainOptions:
-    if opt.hidden:
-      continue
+    if not opt.hidden:
+      if opt.c != currentCat or first:
+        currentCat = opt.c
+        if first:
+          first = false
+        else:
+          echo ""
+        echo "  " & categoryName(currentCat) & ":"
 
-    if opt.c != currentCat or first:
-      currentCat = opt.c
-      if first:
-        first = false
+      var optStr = "    " & opt.names
+      if opt.metavar != "":
+        optStr &= " " & opt.metavar
+
+      if optStr.len >= optWidth:
+        echo optStr
+        let wrapped = wrapText(opt.help, helpWidth, 0)
+        for line in wrapped.split("\n"):
+          echo " ".repeat(optWidth) & line
       else:
-        echo ""
-      echo "  " & categoryName(currentCat) & ":"
-
-    var optStr = "    " & opt.names
-    if opt.metavar != "":
-      optStr &= " " & opt.metavar
-
-    if optStr.len >= optWidth:
-      echo optStr
-      let wrapped = wrapText(opt.help, helpWidth, 0)
-      for line in wrapped.split("\n"):
-        echo " ".repeat(optWidth) & line
-    else:
-      let padding = optWidth - optStr.len
-      let wrapped = wrapText(opt.help, helpWidth, optWidth)
-      let helpLines = wrapped.split("\n")
-      echo optStr & " ".repeat(padding) & helpLines[0]
-      for i in 1 ..< helpLines.len:
-        echo helpLines[i]
+        let padding = optWidth - optStr.len
+        let wrapped = wrapText(opt.help, helpWidth, optWidth)
+        let helpLines = wrapped.split("\n")
+        echo optStr & " ".repeat(padding) & helpLines[0]
+        for i in 1 ..< helpLines.len:
+          echo helpLines[i]
 
   echo "\n    -h, --help" & " ".repeat(optWidth - 14) &
     wrapText("Show info about this program then exit", helpWidth, optWidth)
   echo ""
   quit(0)
 
-proc parseTwoLengths(val, opt: string): (PackedInt, PackedInt) =
+proc parseTwoLengths(val, opt: string): (TimeSpec, TimeSpec) =
   var vals = val.strip().split(",")
   if vals.len == 1:
     vals.add vals[0]
   if vals.len != 2:
-    error &"--{opt} has too many arguments."
+    error &"{opt} has too many arguments."
   if "end" in vals:
     error "Invalid number: 'end'"
   if "start" in vals:
     error "Invalid number: 'start'"
   return (parseTime(vals[0]), parseTime(vals[1]))
 
-proc parseTransition(val: string): (TransitionKind, PackedInt, PackedInt) =
-  result[2] = pack(true, 1000) # default minimum cut: one second
+proc parseTransition(val: string): (TransitionKind, TimeSpec, TimeSpec) =
+  result[2] = millis(1000) # default minimum cut
   let parts = val.split(':')
-  if parts.len notin [2, 3]:
+  # `:` separates the parts, so a clock time or timecode can't be one.
+  const noClock = "; ':' separates its parts, so write times like 1s, not 0:01"
+  if parts.len > 3:
+    error "--transition expects KIND:DURATION[:MIN-CUT]" & noClock
+  if parts.len < 2:
     error "--transition expects KIND:DURATION[:MIN-CUT]"
   if not parseTransitionKind(parts[0], result[0]):
     var ids = @["constant-gain"]
     for info in transitionInfo: ids.add info.id
     error &"Unknown transition kind: '{parts[0]}'{didYouMean(parts[0], ids)}"
   result[1] = parseTimeSimple(parts[1])
-  if result[1].getNumber <= 0:
-    error "--transition duration must be greater than zero"
+  if result[1].sign <= 0:
+    error "--transition duration must be greater than zero" &
+      (if parts.len == 3: noClock else: "")
   if parts.len == 3:
     result[2] = parseTimeSimple(parts[2])
-    if result[2].getNumber < 0:
+    if result[2].sign < 0:
       error "--transition minimum cut duration cannot be negative"
 
-proc parseTimeRange(val, opt: string): (PackedInt, PackedInt) =
-  var vals = val.strip().split(",")
+proc parseTimeRange(val, opt: string): (TimeSpec, TimeSpec) =
+  let vals = val.strip().split(",")
   if vals.len < 2:
-    error &"--{opt} has too few arguments"
+    error &"{opt} has too few arguments"
   if vals.len > 2:
-    error &"--{opt} has too many arguments"
+    error &"{opt} has too many arguments"
   return (parseTime(vals[0]), parseTime(vals[1]))
+
+proc parseMarker(val: string): SourceMarker =
+  ## TIME[..END][,NAME[,COLOR[,NOTE]]]; the note keeps any further commas.
+  let parts = val.split(",", maxsplit = 3)
+  let times = parts[0].strip().split("..")
+  if times.len > 2 or times[0] == "":
+    error &"--marker needs TIME or START..END, got '{parts[0]}'"
+  result.start = parseTime(times[0])
+  result.stop = (if times.len == 2: parseTime(times[1]) else: result.start)
+  if parts.len > 1: result.name = parts[1]
+  if parts.len > 2 and parts[2].strip() != "" and
+      not toMarkerColor(parts[2].strip().toLowerAscii, result.color):
+    error &"--marker color must be one of: " & MarkerColor.toSeq.join(", ") &
+      &"; got '{parts[2]}'"
+  if parts.len > 3: result.note = parts[3]
 
 proc parseNum(val, opt: string): float64 =
   let (num, unit) = splitNumStr(val)
@@ -130,34 +145,35 @@ proc parseNum(val, opt: string): float64 =
   elif unit == "":
     result = num
   else:
-    error &"--{opt} has unknown unit: {unit}"
+    error &"{opt} has unknown unit: {unit}"
 
 proc parseResolution(val, opt: string): (int32, int32) =
   let vals = val.strip().split(",")
   if len(vals) != 2:
-    error &"'{val}': --{opt} takes two numbers"
+    error &"'{val}': {opt} takes two numbers"
 
   var a, b: int
   let s0 = vals[0].strip()
   let s1 = vals[1].strip()
   if parseSaturatedNatural(s0, a) != s0.len or parseSaturatedNatural(s1, b) != s1.len:
-    error &"'{val}': --{opt} takes two numbers"
+    error &"'{val}': {opt} takes two numbers"
   if a < 2 or b < 2 or ((a or b) and 1) != 0:
-    error &"--{opt} must be even and >= 2"
+    error &"{opt} must be even and >= 2"
   if a > high(int32) or b > high(int32):
-    error &"--{opt} got an invalid/too high number"
+    error &"{opt} got an invalid/too high number"
   return (a.int32, b.int32)
 
 proc parseSampleRate(val: string): cint =
   let (num, unit) = splitNumStr(val)
+  var hz = num
   if unit == "kHz" or unit == "KHz":
-    result = cint(num * 1000)
+    hz = num * 1000
   elif unit notin ["", "Hz"]:
     error &"Unknown unit: '{unit}'"
-  else:
-    result = cint(num)
-  if result < 1:
-    error "Samplerate must be positive"
+  # Checked as a float: converting to cint first would wrap a huge rate.
+  if not (hz >= minSampleRate.float64 and hz <= maxSampleRate.float64):
+    error &"Samplerate must be in range [{minSampleRate}, {maxSampleRate}]: '{val}'"
+  result = cint(hz)
 
 proc frameRateArg(val: string): AVRational =
   result = (try: parseFrameRate(val) except ValueError as e: error e.msg)
@@ -355,19 +371,19 @@ proc actionFromUserSpeed(val: float64): Actions =
   elif val <= 0.0 or val >= 99999.0: aCut
   else: newActions([Action(kind: actSpeed, val: val)])
 
-proc parseSpeedRange(val: string): (Actions, PackedInt, PackedInt) =
+proc parseSpeedRange(val: string): (Actions, TimeSpec, TimeSpec) =
   let vals = val.strip().split(",")
   if vals.len < 3:
     error "--set-speed has too few arguments"
   if vals.len > 3:
     error "--set-speed has too many arguments"
 
-  let speed = parseSpeed(vals[0], "set-speed")
+  let speed = parseSpeed(vals[0], "--set-speed")
   let action = actionFromUserSpeed(speed)
   return (action, parseTime(vals[1]), parseTime(vals[2]))
 
 proc parseActionAndRange(
-    val: string, args: var mainArgs): (Actions, PackedInt, PackedInt) =
+    val: string, args: var mainArgs): (Actions, TimeSpec, TimeSpec) =
   let parts = splitUnescaped(val.strip(), ',', textOnly = true)
   if parts.len < 3:
     error "--set-action has too few arguments"
@@ -424,7 +440,7 @@ proc setLabeledEdit(args: var mainArgs, label: int, expr: EditExpr) =
 
 const mainArgumentOptions = {
   coEdit, coWhenActive, coWhenInactive, coMargin, coSmooth, coTransition,
-  coOutput, coCutOut, coAddIn, coSetSpeed, coSetAction, coSilentSpeed,
+  coOutput, coCutOut, coAddIn, coSetSpeed, coSetAction, coMarker, coSilentSpeed,
   coVideoSpeed, coExport, coFrameRate, coSampleRate, coResolution, coBackground,
   coYtDlpLocation, coOutputFormat, coYtDlpExtras, coProgress, coVcodec,
   coVideoBitrate, coCrf, coGop, coVprofile, coPreset, coPixFmt, coScale, coFont, coAcodec,
@@ -452,10 +468,26 @@ judge making cuts.
   var audio = AudioSettings()
   var showVersion: bool = false
   var expecting = coNone
+  # The option as typed, for messages: `expecting` can't tell -c:v from --vcodec.
+  var expectingKey = ""
   # Label for a pending "edit"/"when" value (plain --edit => 1).
   var expectingLabel: int = 1
   var parseOptions = true
   var positionalStart = int.high # index of first input after `--`
+  # A range option takes ranges until an argument isn't one, as in
+  # `--cut 0,30 -30sec,end video.mp4`.
+  var moreRanges = coNone
+
+  proc addRange(args: var mainArgs, opt: CliOption, key, optKey: string) =
+    case opt
+    of coAddIn:
+      let span = parseTimeRange(key, optKey)
+      args.setAction.add (aNil, span[0], span[1])
+    of coCutOut:
+      let span = parseTimeRange(key, optKey)
+      args.setAction.add (aCut, span[0], span[1])
+    else:
+      args.setAction.add parseSpeedRange(key)
 
   func isKnownOption(key: string): bool =
     for opt in mainOptions:
@@ -466,6 +498,16 @@ judge making cuts.
 
   let cmdLineParams = commandLineParams()
   for key in cmdLineParams:
+    if moreRanges != coNone:
+      if parseOptions and expecting == coNone:
+        try:
+          args.addRange(moreRanges, key, expectingKey)
+          continue
+        except AutoEditorError as e:
+          # A mistyped range would otherwise be taken for an input file.
+          if ',' in key and not key.startsWith("--") and not fileExists(key):
+            error e.msg
+      moreRanges = coNone
     if parseOptions and expecting == coNone and key == "--":
       parseOptions = false
       positionalStart = args.inputs.len
@@ -479,8 +521,10 @@ judge making cuts.
         if lf.matched:
           expecting = lf.kind
           expectingLabel = lf.label
+          expectingKey = key
           continue
         if genCliMacro(key, args, mainOptions):
+          expectingKey = key
           continue
         if key in ["-h", "--help"]:
           printHelp()
@@ -490,7 +534,7 @@ judge making cuts.
       printHelp()
     elif key.startsWith("--") or isKnownOption(key) or
         parseLabeledFlag(key).matched:
-      error &"--{expecting} needs argument, got option: {key}"
+      error &"{expectingKey} needs argument, got option: {key}"
     case expecting
     of coNone:
       args.inputs.add key
@@ -521,22 +565,17 @@ judge making cuts.
         replaceAction(args.whenActive, parseActions(rest))
     of coSilentSpeed:
       replaceAction(args.whenInactive,
-        actionFromUserSpeed(parseSpeed(key, $expecting)))
+        actionFromUserSpeed(parseSpeed(key, expectingKey)))
     of coVideoSpeed:
       replaceAction(args.whenActive,
-        actionFromUserSpeed(parseSpeed(key, $expecting)))
-    of coAddIn:
-      block:
-        let span = parseTimeRange(key, $expecting)
-        args.setAction.add (aNil, span[0], span[1])
-    of coCutOut:
-      block:
-        let span = parseTimeRange(key, $expecting)
-        args.setAction.add (aCut, span[0], span[1])
-    of coSetSpeed:
-      args.setAction.add parseSpeedRange(key)
+        actionFromUserSpeed(parseSpeed(key, expectingKey)))
+    of coAddIn, coCutOut, coSetSpeed:
+      args.addRange(expecting, key, expectingKey)
+      moreRanges = expecting
     of coSetAction:
       args.setAction.add parseActionAndRange(key, args)
+    of coMarker:
+      args.markers.add parseMarker(key)
     of coYtDlpLocation:
       args.ytDlpLocation = key
     of coOutputFormat:
@@ -544,12 +583,12 @@ judge making cuts.
     of coYtDlpExtras:
       args.ytDlpExtras = key
     of coScale:
-      video.scale = parseNum(key, $expecting)
+      video.scale = parseNum(key, expectingKey)
       video.scaleSet = true
     of coFont:
       fallbackFont = key
     of coResolution:
-      args.resolution = parseResolution(key, $expecting)
+      args.resolution = parseResolution(key, expectingKey)
       args.resolutionSet = true
     of coBackground:
       try: args.background = some(parseColor(key))
@@ -559,7 +598,7 @@ judge making cuts.
     of coFrameRate:
       args.frameRate = frameRateArg(key)
     of coVcodec:
-      video.codec = key
+      video.codec = codecAlias(key)
     of coVideoBitrate:
       video.bitrate = parseBitrate(key)
     of coCrf:
@@ -580,7 +619,7 @@ judge making cuts.
     of coPixFmt:
       video.pixFmt = key
     of coAcodec:
-      audio.codec = key
+      audio.codec = codecAlias(key)
     of coLayout:
       audio.layout = key
     of coAudioNormalize:
@@ -593,9 +632,9 @@ judge making cuts.
       except ValueError:
         error &"{key} is not a choice for --progress\nchoices are:\n  modern, classic, ascii, machine, none"
     of coMargin:
-      args.margin = parseTwoLengths(key, $expecting)
+      args.margin = parseTwoLengths(key, expectingKey)
     of coSmooth:
-      args.smooth = parseTwoLengths(key, $expecting)
+      args.smooth = parseTwoLengths(key, expectingKey)
     of coTransition:
       (args.transitionKind, args.transition, args.transitionMinCut) =
         parseTransition(key)
@@ -607,7 +646,7 @@ judge making cuts.
     expectingLabel = 1
 
   if expecting != coNone:
-    error &"--{expecting} needs argument."
+    error &"{expectingKey} needs argument."
 
   if showVersion:
     echo version
@@ -632,7 +671,7 @@ judge making cuts.
   # Multiple inputs are handled later by the multi-source render/export policy
   # in conductor.editMedia, which also covers imported timelines.
   if args.adds.len > 0:
-    requireLicense(args, "use the `add` action")
+    requireLicense(args, "use the `add` action", "cli-add")
 
   var micTempPath = ""
   defer:
@@ -650,11 +689,11 @@ judge making cuts.
         let outputExt = agSplitFile(args.output).ext.toLowerAscii
         let keepRecording = args.`export`.kind notin
           {exAuto, exDefault, exClipSequence} or
-          outputExt in [".xml", ".fcpxml", ".mlt", ".kdenlive", ".otio",
+          outputExt in [".xml", ".fcpxml", ".mlt", ".kdenlive", ".otio", ".edl",
                         ".json", ".v1", ".v2", ".v3"]
         var capturePath: string
         if keepRecording:
-          if args.output == "-":
+          if args.output == "-" or isDevicePath(args.output):
             capturePath = "mic_RECORDING.mka"
           else:
             let (outDir, outName, _) = agSplitFile(args.output)

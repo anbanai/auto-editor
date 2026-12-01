@@ -1,5 +1,4 @@
-import std/[times, math, strutils, strformat, os]
-import std/[typedthreads, atomics]
+import std/[atomics, math, os, strformat, strutils, times, typedthreads]
 when not defined(windows):
   import std/posix
   var SIGWINCH {.importc, header: "<signal.h>".}: cint
@@ -8,7 +7,7 @@ when defined(macosx):
   import std/osproc
 
 import ../log
-import ./term
+import ../lib/term
 
 when not defined(windows):
   var termResized {.global.}: Atomic[bool]
@@ -46,12 +45,12 @@ type
     progress: Atomic[float]
     total: Atomic[float]
     shouldStop: Atomic[bool]
-    paused: Atomic[bool]   # set by end() to halt writes
+    paused: Atomic[bool] # set by end() to halt writes
     sleeping: Atomic[bool] # set by worker to acknowledge it isn't writing
     title: string
     lenTitle: int
     begin: float
-    config: ptr BarConfig  # Share constant config via pointer
+    config: ptr BarConfig # Share constant config via pointer
 
   ProgressHook* = proc (title: string, current, total: float) {.nimcall, gcsafe, raises: [].}
 
@@ -76,10 +75,10 @@ proc createBarString(config: BarConfig, progress: float, width: int): string =
   let partCharFinal = if width - wholeWidth - 1 < 0: "" else: partChar
 
   result = config.brackets.left &
-           config.chars[^1].repeat(wholeWidth) &
-           partCharFinal &
-           config.chars[0].repeat(max(0, width - wholeWidth - 1)) &
-           config.brackets.right
+    config.chars[^1].repeat(wholeWidth) &
+    partCharFinal &
+    config.chars[0].repeat(max(0, width - wholeWidth - 1)) &
+    config.brackets.right
 
 proc formatProgressOutput(config: BarConfig, title: string, lenTitle, columns: int,
     progress, rate, begin, currentIndex, total: float): string =
@@ -112,40 +111,38 @@ proc progressWorker(data: ThreadData) {.thread.} =
     if data.paused.load():
       data.sleeping.store(true)
       sleep(sleepRate)
-      continue
-
-    data.sleeping.store(false)
-
-    when not defined(windows) and not defined(emscripten):
-      if termResized.load():
-        columns = terminalWidth()
-        termResized.store(false)
-    elif defined(windows):
-      inc widthCounter
-      if widthCounter >= widthRefreshRate:
-        columns = terminalWidth()
-        widthCounter = 0
-
-    let currentProgress = data.progress.load()
-    if currentProgress == lastProgress:
-      data.sleeping.store(true)
-      sleep(sleepRate)
-      continue
-
-    let total = data.total.load()
-    let progress = if total == 0: 0.0 else: min(1.0, max(0.0, currentProgress / total))
-    let rate = if progress == 0: 0.0 else: (epochTime() - data.begin) / progress
-
-    let output = formatProgressOutput(config, data.title, data.lenTitle, columns,
-        progress, rate, data.begin, currentProgress, total)
-    when defined(emscripten):
-      wasmProgressWrite(output.cstring)
     else:
-      stderr.write(output & "\r")
-      stderr.flushFile()
+      data.sleeping.store(false)
 
-    lastProgress = currentProgress
-    sleep(sleepRate)
+      when not defined(windows) and not defined(emscripten):
+        if termResized.load():
+          columns = terminalWidth()
+          termResized.store(false)
+      elif defined(windows):
+        inc widthCounter
+        if widthCounter >= widthRefreshRate:
+          columns = terminalWidth()
+          widthCounter = 0
+
+      let currentProgress = data.progress.load()
+      if currentProgress == lastProgress:
+        data.sleeping.store(true)
+        sleep(sleepRate)
+      else:
+        let total = data.total.load()
+        let progress = if total == 0: 0.0 else: min(1.0, max(0.0, currentProgress / total))
+        let rate = if progress == 0: 0.0 else: (epochTime() - data.begin) / progress
+
+        let output = formatProgressOutput(config, data.title, data.lenTitle, columns,
+            progress, rate, data.begin, currentProgress, total)
+        when defined(emscripten):
+          wasmProgressWrite(output.cstring)
+        else:
+          stderr.write(output & "\r")
+          stderr.flushFile()
+
+        lastProgress = currentProgress
+        sleep(sleepRate)
 
 var
   progressHook* {.threadvar.}: ProgressHook
@@ -164,17 +161,17 @@ proc initBar*(barType: BarType): Bar =
   var hide = false
 
   case barType:
-  of BarType.classic:
+  of classic:
     icon = "⏳"
     chars = @["░", "█"]
     brackets = (left: "[", right: "]")
-  of BarType.ascii:
+  of ascii:
     icon = "& "
     chars = @["-", "#"]
     brackets = (left: "[", right: "]")
   of BarType.machine:
     machine = true
-  of BarType.none:
+  of none:
     hide = true
   else:
     discard # Use default modern style
@@ -187,7 +184,7 @@ proc initBar*(barType: BarType): Bar =
       try:
         let (dateFormat, _) = execCmdEx("defaults read com.apple.menuextra.clock Show24Hour")
         ampm = dateFormat == "0\n"
-      except:
+      except OSError, IOError:
         discard
 
   let config = BarConfig(icon: icon, chars: chars, brackets: brackets,

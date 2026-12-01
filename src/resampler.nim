@@ -1,21 +1,34 @@
 import std/strformat
-import log
-import ffmpeg
-import util/rational
+import ./[ffmpeg, log]
+import ./util/rational
 
 type AudioResampler* = object
-  graph*: ptr AVFilterGraph
   layout: AVChannelLayout
+  templateLayout: AVChannelLayout
+  graph*: ptr AVFilterGraph
   abuffer: ptr AVFilterContext
   abuffersink: ptr AVFilterContext
   frameSize: cint
   templateFormat: cint
   templateRate: cint
-  templateLayout: AVChannelLayout
   format: cint
   rate: cint
   isPassthrough: bool
 
+proc `=destroy`*(resampler: AudioResampler) =
+  # A custom destroy hook skips field destruction, so release fields here.
+  if resampler.graph != nil:
+    var graph = resampler.graph
+    avfilter_graph_free(addr graph)
+  `=destroy`(resampler.layout)
+  `=destroy`(resampler.templateLayout)
+
+proc `=wasMoved`*(resampler: var AudioResampler) =
+  # A nil graph and zeroed layouts own nothing.
+  zeroMem(addr resampler, sizeof(AudioResampler))
+
+proc `=copy`*(dest: var AudioResampler, src: AudioResampler) {.error.}
+proc `=dup`*(src: AudioResampler): AudioResampler {.error.}
 
 func getFormatName(format: cint): string =
   let name = av_get_sample_fmt_name(format)
@@ -32,25 +45,49 @@ proc newAudioResampler*(format: AVSampleFormat, layout: ref AVChannelLayout, rat
   result.rate = rate
   result.isPassthrough = false
 
-proc `=destroy`*(resampler: var AudioResampler) =
-  # A custom destroy hook skips field destruction, so release fields here.
-  if resampler.graph != nil:
-    avfilter_graph_free(addr resampler.graph)
-  `=destroy`(resampler.layout)
-  `=destroy`(resampler.templateLayout)
+proc collect(resampler: var AudioResampler, into: var seq[ptr AVFrame]) =
+  while true:
+    var outFrame = av_frame_alloc()
+    if outFrame == nil:
+      error "Could not alloc output frame"
+    if av_buffersink_get_frame(resampler.abuffersink, outFrame) < 0:
+      av_frame_free(addr outFrame)
+      break
+    into.add(outFrame)
 
-proc `=copy`*(dest: var AudioResampler, src: AudioResampler) {.error.}
+proc cloneFrame(frame: ptr AVFrame): ptr AVFrame =
+  result = av_frame_clone(frame)
+  if result == nil:
+    error "Could not clone passthrough frame"
+
+func matchesTemplate(resampler: AudioResampler, frame: ptr AVFrame): bool =
+  frame.format == resampler.templateFormat and
+    frame.sample_rate == resampler.templateRate and
+    av_channel_layout_compare(addr frame.ch_layout,
+      addr resampler.templateLayout) == 0
 
 proc resample*(resampler: var AudioResampler, frame: ptr AVFrame): seq[ptr AVFrame] =
+  let configured = resampler.graph != nil or resampler.isPassthrough
   # We don't have any input, so don't bother even setting up
-  if resampler.graph == nil and frame == nil:
+  if not configured and frame == nil:
     return @[]
 
+  # The input can change mid-stream (an AAC stream may switch channel
+  # configurations). The output stays as first set up: finish the graph built
+  # for the old input and build another for the new one.
+  if configured and frame != nil and not resampler.matchesTemplate(frame):
+    if resampler.graph != nil:
+      discard av_buffersrc_write_frame(resampler.abuffer, nil)
+      resampler.collect(result)
+      avfilter_graph_free(addr resampler.graph)
+      resampler.abuffer = nil
+      resampler.abuffersink = nil
+    resampler.isPassthrough = false
+
   if resampler.isPassthrough:
-    let cloned = av_frame_clone(frame)
-    if cloned == nil:
-      error "Could not clone passthrough frame"
-    return @[cloned]
+    # Nothing is buffered, so a flush has nothing to return.
+    if frame == nil: return @[]
+    return @[cloneFrame(frame)]
 
   # Take source settings from the first frame
   if resampler.graph == nil:
@@ -72,14 +109,15 @@ proc resample*(resampler: var AudioResampler, frame: ptr AVFrame): seq[ptr AVFra
         resampler.frameSize == 0 and
         av_channel_layout_compare(addr frame.ch_layout, addr resampler.layout) == 0):
       resampler.isPassthrough = true
-      let cloned = av_frame_clone(frame)
-      if cloned == nil:
-        error "Could not clone passthrough frame"
-      return @[cloned]
+      result.add cloneFrame(frame)
+      return
 
     resampler.graph = avfilter_graph_alloc()
     if resampler.graph == nil:
       error "Could not allocate filter graph"
+    # Sample conversion gains nothing from slice threads, and the default
+    # pool starts a thread per core for every graph.
+    resampler.graph.nb_threads = 1
 
     let abuffer = avfilter_get_by_name("abuffer")
     let aformat = avfilter_get_by_name("aformat")
@@ -89,7 +127,8 @@ proc resample*(resampler: var AudioResampler, frame: ptr AVFrame): seq[ptr AVFra
     let extraArgs =
       if frame.pts != AV_NOPTS_VALUE: ":time_base=" & $frame.time_base
       else: ""
-    let abufferArgs = &"sample_rate={frame.sample_rate}:sample_fmt={inputFormatName}:channel_layout={frame.ch_layout}{extraArgs}"
+    let abufferArgs = &"sample_rate={frame.sample_rate}:sample_fmt={inputFormatName}:" &
+      &"channel_layout={frame.ch_layout}{extraArgs}"
 
     var ret = avfilter_graph_create_filter(addr resampler.abuffer, abuffer, nil,
         abufferArgs.cstring, nil, resampler.graph)
@@ -97,7 +136,8 @@ proc resample*(resampler: var AudioResampler, frame: ptr AVFrame): seq[ptr AVFra
       error "Could not create abuffer"
 
     let outputFormatName = getFormatName(resampler.format)
-    let aformatArgs = &"sample_rates={resampler.rate}:sample_fmts={outputFormatName}:channel_layouts={resampler.layout}"
+    let aformatArgs = &"sample_rates={resampler.rate}:sample_fmts={outputFormatName}:" &
+      &"channel_layouts={resampler.layout}"
 
     var aformatCtx: ptr AVFilterContext = nil
     ret = avfilter_graph_create_filter(addr aformatCtx, aformat, nil,
@@ -117,24 +157,8 @@ proc resample*(resampler: var AudioResampler, frame: ptr AVFrame): seq[ptr AVFra
     if ret >= 0: ret = avfilter_graph_config(resampler.graph, nil)
     if ret < 0: error "Failed to connect filters"
 
-  if frame != nil:
-    # Only validate critical properties that would break the filter graph
-    if (frame.format != resampler.templateFormat or
-        frame.sample_rate != resampler.templateRate or
-        av_channel_layout_compare(addr frame.ch_layout, addr resampler.templateLayout) != 0):
-      error "Frame does not match resampler setup"
-
   let ret = av_buffersrc_write_frame(resampler.abuffer, frame)
   if ret < 0:
     error &"Error pushing frame to filter: {ret}"
 
-  while true:
-    var outFrame = av_frame_alloc()
-    if outFrame == nil:
-      error "Could not alloc output frame"
-
-    if av_buffersink_get_frame(resampler.abuffersink, outFrame) < 0:
-      av_frame_free(addr outFrame)
-      break
-
-    result.add(outFrame)
+  resampler.collect(result)

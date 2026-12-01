@@ -3,10 +3,8 @@
 ## and leaves these unset.
 
 import std/atomics
-
 import ./[av, log]
 import ./util/bar
-
 export ProgressHook, LogHook, AutoEditorError
 
 type JobHooks* = object
@@ -20,7 +18,7 @@ template withJob*(hooks: JobHooks, body: untyped) =
   progressHook = hooks.progress
   logHook = hooks.log
   cancelFlag = hooks.cancel
-  # Global and cumulative in the CLI, where each process runs one job.
+  # Cumulative in the CLI, where each process runs one job.
   decodeErrors = 0
   try:
     body

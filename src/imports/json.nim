@@ -1,7 +1,7 @@
 import std/[json, strformat]
-
-import ../[action, av, ffmpeg, media, log, timeline]
-import ../util/[color, lang, rational]
+import ../[action, av, ffmpeg, log, media, timeline]
+import ../lib/[audioutil, lang]
+import ../util/[color, rational]
 
 proc parseActionOrErr(val: string): Action {.raises: [AutoEditorError].} =
   try: parseAction(val)
@@ -51,6 +51,9 @@ proc parseClip(node: JsonNode, interner: var StringInterner,
 
   result.effects = index.intern(effects, group)
 
+func clampEase(v: float): float32 {.inline.} =
+  if v != v: defaultEase else: float32(clamp(v, 0.0, 100.0))
+
 proc parseTransition(node: JsonNode): Transition {.raises: [AutoEditorError].} =
   let kind = node{"kind"}.getStr("")
   if not parseTransitionKind(kind, result.kind):
@@ -64,6 +67,8 @@ proc parseTransition(node: JsonNode): Transition {.raises: [AutoEditorError].} =
   of "center": result.alignment = taCenter
   of "end": result.alignment = taEnd
   else: error "Invalid transition alignment"
+  result.easeIn = clampEase(node{"easeIn"}.getFloat(defaultEase))
+  result.easeOut = clampEase(node{"easeOut"}.getFloat(defaultEase))
 
 proc parseTransitions(node: JsonNode,
     trackCount: int): seq[seq[Transition]] {.raises: [AutoEditorError].} =
@@ -85,7 +90,7 @@ proc parseV3*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
     error "Invalid timebase json value"
 
   let srVal = jsonNode{"samplerate"}.getInt(0)
-  if srVal > high(cint) or srVal < 100:
+  if srVal < minSampleRate or srVal > maxSampleRate:
     error "Invalid samplerate json value"
   result.sr = srVal.cint
 
@@ -141,6 +146,61 @@ proc parseV3*(jsonNode: JsonNode, interner: var StringInterner): v3 {.raises: [A
       for audioNode in trackNode:
         track.add(parseClip(audioNode, interner, result.effects, effectIndex))
       result.a.add track
+
+  # Subtitle streams carried through the cuts, indexed like the sources'
+  # subtitle streams.
+  let sNode = jsonNode{"sidecar"}
+  if sNode != nil and sNode.kind == JArray:
+    for trackNode in sNode:
+      if trackNode.kind != JArray or trackNode.len == 0:
+        error "'sidecar' layers must be non-empty arrays"
+      var track: seq[Clip]
+      for clipNode in trackNode:
+        track.add(parseClip(clipNode, interner, result.effects, effectIndex))
+      result.s.add track
+
+  let cNode = jsonNode{"c"}
+  if cNode != nil and cNode.kind == JArray:
+    for trackNode in cNode:
+      if trackNode.kind != JObject:
+        error "'c' tracks must be objects"
+      var track = CaptionTrack(lang: toLang(trackNode{"lang"}.getStr("")))
+      let cues = trackNode{"cues"}
+      if cues == nil or cues.kind != JArray or cues.len == 0:
+        error "'c' tracks need a non-empty 'cues' array"
+      for cueNode in cues:
+        let textNode = cueNode{"text"}
+        if textNode == nil or textNode.kind != JString:
+          error "Caption cues need a 'text' string"
+        let cue = Caption(start: cueNode{"start"}.getBiggestInt(-1),
+          dur: cueNode{"dur"}.getBiggestInt(-1), text: textNode.getStr)
+        if cue.start < 0:
+          error "Invalid caption start json value"
+        if cue.dur <= 0:
+          error "Invalid caption dur json value"
+        track.cues.add cue
+      result.c.add track
+
+  let markersNode = jsonNode{"markers"}
+  if markersNode != nil:
+    if markersNode.kind != JArray: error "'markers' must be an array"
+    var unknownColors = 0
+    for m in markersNode:
+      if m.kind != JObject: error "'markers' entries must be objects"
+      var marker = Marker(start: m{"start"}.getBiggestInt(-1),
+        dur: m{"dur"}.getBiggestInt(0), name: m{"name"}.getStr(""),
+        note: m{"note"}.getStr(""))
+      if marker.start < 0:
+        error "Invalid marker start json value"
+      if marker.dur < 0:
+        error "Invalid marker dur json value"
+      # One odd color shouldn't fail a whole file; it gets the default.
+      let colorNode = m{"color"}
+      if colorNode != nil and not toMarkerColor(colorNode.getStr(""), marker.color):
+        inc unknownColors
+      result.markers.add marker
+    if unknownColors > 0:
+      warning &"{unknownColors} marker(s) with an unknown color made {mcBlue}"
 
   let langsNode = jsonNode{"langs"}
   if langsNode != nil and langsNode.kind == JArray:

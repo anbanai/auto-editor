@@ -1,8 +1,7 @@
 import std/[math, options, strformat]
-
 import ../[av, cache, ffmpeg, log]
-import ../util/[bar, rational]
 import ../lib/dnorm16
+import ../util/[bar, rational]
 import ./motion # reuse the generic VideoProcessor + videoPipeline frame pump
 
 const AV_PIX_FMT_FLAG_PAL = 1'u64 shl 1
@@ -40,15 +39,15 @@ proc blackLumaMax(fmt: AVPixelFormat, range: AVColorRange, thres: uint8): int =
     error "Could not allocate luma probe"
   let vsub = av_pix_fmt_desc_get(fmt).log2_chroma_h.int
   for p in 0 ..< src.data.len:
-    if src.data[p] == nil: continue
-    # Other planes get neutral chroma; fill no more rows than a subsampled
-    # plane has.
-    let rows = (if p == 0: h else: (h + (1 shl vsub) - 1) shr vsub)
-    for y in 0 ..< rows:
-      let row = cast[ptr UncheckedArray[uint8]](cast[int](src.data[p]) +
-        y * src.linesize[p].int)
-      for x in 0 ..< src.linesize[p].int:
-        row[x] = (if p == 0: uint8(min(x, 255)) else: 128'u8)
+    if src.data[p] != nil:
+      # Other planes get neutral chroma; fill no more rows than a subsampled
+      # plane has.
+      let rows = (if p == 0: h else: (h + (1 shl vsub) - 1) shr vsub)
+      for y in 0 ..< rows:
+        let row = cast[ptr UncheckedArray[uint8]](cast[int](src.data[p]) +
+          y * src.linesize[p].int)
+        for x in 0 ..< src.linesize[p].int:
+          row[x] = (if p == 0: uint8(min(x, 255)) else: 128'u8)
   dst.format = AV_PIX_FMT_GRAY8.cint
   dst.width = w
   dst.height = h
@@ -80,9 +79,10 @@ iterator blackness*(processor: var VideoProcessor, pixelBlack: float32): Unorm16
   let direct = lumaMax != -2
 
   let filter = (if direct: "format=" & $fmt else: "format=gray")
+  let videoStream = processor.formatCtx.streams[processor.videoIndex]
+  let startPts = processor.formatCtx.startPts(videoStream)
   for frame in processor.videoPipeline(filter):
-    let frameTime = (frame.pts * processor.formatCtx.streams[
-        processor.videoIndex].time_base).float64
+    let frameTime = ((frame.pts - startPts) * videoStream.time_base).float64
     let index = round(frameTime * processor.tb.float64).int64
 
     if direct and frame.color_range != lumaRange:

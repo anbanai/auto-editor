@@ -1,5 +1,6 @@
-import std/[os, json, strformat, strutils, typedthreads]
+import std/[json, os, strformat, strutils, typedthreads]
 import ./[av, ffmpeg, log]
+import ./lib/[lang, pausecut, srttime]
 
 type
   WhisperCtx = pointer
@@ -148,6 +149,9 @@ void ae_parakeet_free(void *ctx) {
     maxLen: cint, onSegment: WhisperSegmentCb, user: pointer):
     cint {.importc, nodecl, cdecl.}
   proc ae_whisper_free(ctx: WhisperCtx) {.importc, nodecl, cdecl.}
+  proc whisper_lang_max_id(): cint {.importc, nodecl, cdecl.}
+  proc whisper_lang_str(id: cint): cstring {.importc, nodecl, cdecl.}
+  proc whisper_lang_str_full(id: cint): cstring {.importc, nodecl, cdecl.}
   proc ae_parakeet_init(modelPath: cstring, useGpu,
       verbose: cint): WhisperCtx {.importc, nodecl, cdecl.}
   proc ae_parakeet_run(ctx: WhisperCtx, samples: ptr float32, nSamples: cint,
@@ -160,6 +164,9 @@ else:
     language: cstring, translate: cint, nThreads: cint, initialPrompt: cstring,
     maxLen: cint, onSegment: WhisperSegmentCb, user: pointer): cint = -1
   proc ae_whisper_free(ctx: WhisperCtx) = discard
+  proc whisper_lang_max_id(): cint = -1
+  proc whisper_lang_str(id: cint): cstring = nil
+  proc whisper_lang_str_full(id: cint): cstring = nil
   proc ae_parakeet_init(modelPath: cstring, useGpu, verbose: cint): WhisperCtx = nil
   proc ae_parakeet_run(ctx: WhisperCtx, samples: ptr float32, nSamples: cint,
     nThreads, splitWords: cint, onSegment: WhisperSegmentCb,
@@ -169,8 +176,30 @@ else:
 # Whisper and parakeet GGUFs share the same ggml magic, and a failed
 # whisper_init on a parakeet file leaks Metal buffers, so probing is not an
 # option — go by the conventional model file name (ggml-parakeet-*).
+proc whisperLanguage*(language: string): string =
+  ## `language` as whisper names it: "auto", an ISO 639-1 code like "fr", or
+  ## an English name like "french". ISO 639-2 codes and tags like "fr-CA"
+  ## become the ISO 639-1 code.
+  # whisper ignores a language it doesn't know and detects one instead.
+  let lang = language.toLowerAscii
+  if lang == "auto": return lang
+  var known: seq[string]
+  for id in 0.cint .. whisper_lang_max_id():
+    known.add $whisper_lang_str(id)
+    known.add $whisper_lang_str_full(id)
+  if lang in known: return lang
+  for two in toLang(lang).iso639_1Codes:
+    if two in known: return two
+  error &"Unknown language: {language}"
+
 func isParakeetModel*(model: string): bool =
   "parakeet" in model.extractFilename.toLowerAscii
+
+func defaultQueue*(model: string): int =
+  ## The longest segment, in seconds, to hand `model` at once. Whisper reads
+  ## 30 second windows; parakeet's encoder takes the whole segment, and fewer
+  ## segments mean fewer cuts through running speech.
+  if isParakeetModel(model): 120 else: 30
 
 # Apple SpeechAnalyzer backend (src/ae_speech.swift), selected with model "apple".
 when defined(appleSpeech):
@@ -185,11 +214,12 @@ else:
   proc ae_speech_free(ctx: WhisperCtx) = discard
 
 const
-  Rate = 16000            # whisper's sample rate; the graph resamples to it
-  WinSize = 480           # 30ms analysis window, matching auto-editor's chunking
+  Rate = 16000 # whisper's sample rate; the graph resamples to it
+  WinSize = 480 # 30ms analysis window, matching auto-editor's chunking
   SilenceGap = Rate div 2 # 0.5s of trailing silence ends an utterance
   PrerollMax = Rate div 5 # keep 0.2s of pre-speech audio so onsets aren't clipped
-  MinSpeech = Rate div 5  # ignore <0.2s blips (clicks, coughs)
+  MinSpeech = Rate div 5 # ignore <0.2s blips (clicks, coughs)
+  CutSearch = Rate * 5 # how far back a full segment looks for a pause to end on
 
 type OutCtx = object
   f: File
@@ -197,9 +227,6 @@ type OutCtx = object
   splitWords: bool
   index: int
   segStartMs: int64
-
-func srtTime(ms: int64): string =
-  &"{ms div 3600000:02}:{(ms div 60000) mod 60:02}:{(ms div 1000) mod 60:02},{ms mod 1000:03}"
 
 # Called by whisper_stream.c per text segment, on this (main) thread, so Nim GC
 # and File writes are safe.
@@ -266,7 +293,7 @@ proc whisperWorker(a: ptr WorkerArgs) {.thread.} =
     if rc != 0:
       stderr.writeLine(&"transcription failed on segment at {job.startMs} ms; skipping")
 
-type PacketSource* = proc(pkt: ptr AVPacket): cint
+type PacketSource* = proc(pkt: ptr AVPacket): cint {.gcsafe.}
   ## Fills `pkt` like av_read_frame: 0 on success, AVERROR_EAGAIN to retry,
   ## any other negative value ends the stream.
 
@@ -285,6 +312,7 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
   ## been read, for a progress display.
   let useApple = model == "apple"
   let useParakeet = not useApple and isParakeetModel(model)
+  var language = language
   var wctx: WhisperCtx
   if useApple:
     when defined(appleSpeech):
@@ -306,6 +334,7 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
       else:
         error "This build of auto-editor has no whisper support"
   else:
+    language = whisperLanguage(language)
     wctx = ae_whisper_init(model.cstring, 1, (if debug: 1.cint else: 0.cint))
     if wctx == nil:
       when defined(whisper):
@@ -325,38 +354,49 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
   defer: (if output != "-": outFile.close())
 
   # Resample whatever the device gives us to mono f32 @16k for whisper.
-  let sr = audioStream.codecpar.sample_rate
-  let fmt = cast[AVSampleFormat](audioStream.codecpar.format)
-  let fmtName = av_get_sample_fmt_name(fmt.cint)
-  let chl = $audioStream.codecpar.ch_layout
-  let tb = audioStream.time_base
-  let bufferArgs = &"sample_rate={sr}:sample_fmt={fmtName}:channel_layout={chl}:time_base={tb.num}/{tb.den}"
-
-  let graph = avfilter_graph_alloc()
-  if graph == nil: error "out of memory"
+  var graph: ptr AVFilterGraph
+  var srcCtx, sinkCtx: ptr AVFilterContext
+  var inRate, inFmt: cint
+  var inLayout: AVChannelLayout
   defer: avfilter_graph_free(addr graph)
 
-  var srcCtx, resCtx, afmtCtx, sinkCtx: ptr AVFilterContext
-  var ret = avfilter_graph_create_filter(addr srcCtx,
-    avfilter_get_by_name("abuffer"), nil, bufferArgs.cstring, nil, graph)
-  if ret >= 0:
-    ret = avfilter_graph_create_filter(addr resCtx,
-      avfilter_get_by_name("aresample"), nil, "16000", nil, graph)
-  if ret >= 0:
-    ret = avfilter_graph_create_filter(addr afmtCtx,
-      avfilter_get_by_name("aformat"), nil,
-      "sample_fmts=flt:channel_layouts=mono:sample_rates=16000", nil, graph)
-  if ret >= 0:
-    ret = avfilter_graph_create_filter(addr sinkCtx,
-      avfilter_get_by_name("abuffersink"), nil, nil, nil, graph)
-  if ret < 0: error "Failed to create audio filters"
-  if avfilter_link(srcCtx, 0, resCtx, 0) < 0 or
-      avfilter_link(resCtx, 0, afmtCtx, 0) < 0 or
-      avfilter_link(afmtCtx, 0, sinkCtx, 0) < 0:
-    error "Failed to connect filters"
-  graph.nb_threads = threads
-  if avfilter_graph_config(graph, nil) < 0:
-    error "Failed to configure filter graph"
+  proc buildGraph(rate, fmt: cint, layout: ptr AVChannelLayout) =
+    avfilter_graph_free(addr graph)
+    inRate = rate
+    inFmt = fmt
+    discard av_channel_layout_copy(addr inLayout, layout)
+    let fmtName = av_get_sample_fmt_name(fmt)
+    let tb = audioStream.time_base
+    let bufferArgs = &"sample_rate={rate}:sample_fmt={fmtName}:channel_layout={layout[]}:" &
+      &"time_base={tb.num}/{tb.den}"
+
+    graph = avfilter_graph_alloc()
+    if graph == nil: error "out of memory"
+
+    var resCtx, afmtCtx: ptr AVFilterContext
+    var ret = avfilter_graph_create_filter(addr srcCtx,
+      avfilter_get_by_name("abuffer"), nil, bufferArgs.cstring, nil, graph)
+    if ret >= 0:
+      ret = avfilter_graph_create_filter(addr resCtx,
+        avfilter_get_by_name("aresample"), nil, "16000", nil, graph)
+    if ret >= 0:
+      ret = avfilter_graph_create_filter(addr afmtCtx,
+        avfilter_get_by_name("aformat"), nil,
+        "sample_fmts=flt:channel_layouts=mono:sample_rates=16000", nil, graph)
+    if ret >= 0:
+      ret = avfilter_graph_create_filter(addr sinkCtx,
+        avfilter_get_by_name("abuffersink"), nil, nil, nil, graph)
+    if ret < 0: error "Failed to create audio filters"
+    if avfilter_link(srcCtx, 0, resCtx, 0) < 0 or
+        avfilter_link(resCtx, 0, afmtCtx, 0) < 0 or
+        avfilter_link(afmtCtx, 0, sinkCtx, 0) < 0:
+      error "Failed to connect filters"
+    graph.nb_threads = threads
+    if avfilter_graph_config(graph, nil) < 0:
+      error "Failed to configure filter graph"
+
+  buildGraph(audioStream.codecpar.sample_rate, audioStream.codecpar.format,
+    addr audioStream.codecpar.ch_layout)
 
   var oc = OutCtx(f: outFile, format: format, splitWords: splitWords)
   let maxSeg = queue * Rate
@@ -381,6 +421,28 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
     inSpeech = false
     silenceRun = 0
     speechSamples = 0
+
+  proc cutSeg() =
+    # A segment that fills up mid-speech ends at its last pause, not its last
+    # sample: a model given half a word invents the rest. The audio after the
+    # pause opens the next segment.
+    let spanStart = seg.len - min(CutSearch, maxSeg div 2)
+    let cut = spanStart + quietestCut(seg.toOpenArray(spanStart, seg.high),
+      WinSize, threshold)
+    let rest = seg[cut .. ^1]
+    let restSpeech = loudSamples(rest, WinSize, threshold)
+    let restStart = segStartSample + cut
+    let restSilence = min(silenceRun, rest.len)
+
+    seg.setLen(cut)
+    speechSamples = max(speechSamples - restSpeech, 0)
+    flushSeg()
+
+    seg.add(rest)
+    inSpeech = true
+    segStartSample = restStart
+    speechSamples = restSpeech
+    silenceRun = restSilence
 
   proc gateWindow(w: ptr UncheckedArray[float32], L: int) =
     var peak: float32 = 0
@@ -412,7 +474,7 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
         preroll = preroll[preroll.len - PrerollMax .. ^1]
 
     if inSpeech and seg.len >= maxSeg:
-      flushSeg()
+      cutSeg()
 
   proc gateFrame(fr: ptr AVFrame) =
     let n = fr.nb_samples.int
@@ -432,6 +494,23 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
   let pkt = av_packet_alloc()
   defer: av_packet_free(addr pkt)
 
+  proc drainSink() =
+    while av_buffersink_get_frame_flags(sinkCtx, outFrame, 0) >= 0:
+      gateFrame(outFrame)
+      av_frame_unref(outFrame)
+
+  proc feed(fr: ptr AVFrame) =
+    # abuffer refuses frames that differ from its setup, and a stream can
+    # switch channel configurations mid-way (AAC): finish this graph and
+    # build one for the new input.
+    if fr.sample_rate != inRate or fr.format != inFmt or
+        av_channel_layout_compare(addr fr.ch_layout, addr inLayout) != 0:
+      discard av_buffersrc_write_frame(srcCtx, nil)
+      drainSink()
+      buildGraph(fr.sample_rate, fr.format, addr fr.ch_layout)
+    discard av_buffersrc_write_frame(srcCtx, fr)
+    drainSink()
+
   var wargs = WorkerArgs(wctx: wctx, apple: useApple, parakeet: useParakeet,
     oc: addr oc, jobs: addr jobs,
     language: language, translate: (if translate: 1.cint else: 0.cint),
@@ -444,36 +523,28 @@ proc run*(readPacket: PacketSource, audioStream: ptr AVStream,
     let ret = readPacket(pkt)
     if ret == AVERROR_EAGAIN:
       sleep(5)
-      continue
-    if ret < 0:
-      if ret != AVERROR_EOF:
-        warning &"Stopped reading audio: {av_err2str(ret)}"
-      break
-    if pkt.stream_index == audioStream.index and avcodec_send_packet(dec, pkt) >= 0:
-      while avcodec_receive_frame(dec, frame) >= 0:
-        discard av_buffersrc_write_frame(srcCtx, frame)
-        av_frame_unref(frame)
-        while av_buffersink_get_frame_flags(sinkCtx, outFrame, 0) >= 0:
-          gateFrame(outFrame)
-          av_frame_unref(outFrame)
-    av_packet_unref(pkt)
+    else:
+      if ret < 0:
+        if ret != AVERROR_EOF:
+          warning &"Stopped reading audio: {av_err2str(ret)}"
+        break
+      if pkt.stream_index == audioStream.index and avcodec_send_packet(dec, pkt) >= 0:
+        while avcodec_receive_frame(dec, frame) >= 0:
+          feed(frame)
+          av_frame_unref(frame)
+      av_packet_unref(pkt)
 
   # Flush the decoder first: delay codecs (AAC/MP3) still hold the last frames,
   # which carry the end of the final utterance.
   discard avcodec_send_packet(dec, nil)
   while avcodec_receive_frame(dec, frame) >= 0:
-    discard av_buffersrc_write_frame(srcCtx, frame)
+    feed(frame)
     av_frame_unref(frame)
-    while av_buffersink_get_frame_flags(sinkCtx, outFrame, 0) >= 0:
-      gateFrame(outFrame)
-      av_frame_unref(outFrame)
 
   # Drain the resampler, enqueue whatever utterance was in progress, then let the
   # worker finish the whole backlog (Ctrl-C included) before we tear anything down.
   discard av_buffersrc_write_frame(srcCtx, nil)
-  while av_buffersink_get_frame_flags(sinkCtx, outFrame, 0) >= 0:
-    gateFrame(outFrame)
-    av_frame_unref(outFrame)
+  drainSink()
   flushSeg()
 
   let pending = jobs.peek()
@@ -488,12 +559,13 @@ proc transcribeFile*(input, model, language: string, threads: int,
   ## Write `input`'s first audio stream to `output` as an .srt with a cue per
   ## word: `whisper --format srt --split-words`. `model` is a whisper or
   ## parakeet file, or "apple"; parakeet ignores `language`.
-  var container = (try: av.open(input) except IOError: error "Could not open " &
+  let container = (try: av.open(input) except IOError: error "Could not open " &
     input.extractFilename)
   defer: container.close()
   if container.audio.len == 0: error "No audio stream found"
   let lang = if model != "apple" and isParakeetModel(model): "auto" else: language
   run(fileSource(container.formatContext, stop), container.audio[0], model, lang,
-    translate = false, format = "srt", output = output, queue = 30,
+    translate = false, format = "srt", output = output,
+    queue = defaultQueue(model),
     threshold = 0.04, prompt = "", threads = threads.cint, splitWords = true,
     debug = false, heardMs = heardMs)

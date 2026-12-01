@@ -1,5 +1,4 @@
 import std/strformat
-
 import ./[av, ffmpeg, log, resampler]
 import ./util/rational
 
@@ -102,7 +101,8 @@ proc initAudioBuffer(sampleFmt: AVSampleFormat, channels: cint,
     error "Could not allocate audio FIFO"
 
 proc addSamplesToBuffer(buffer: var AudioBuffer, frame: ptr AVFrame): cint =
-  return av_audio_fifo_write(buffer.fifo, cast[ptr pointer](addr frame.data[0]),
+  # extended_data, not data: planar audio keeps only its first 8 channels there.
+  return av_audio_fifo_write(buffer.fifo, cast[ptr pointer](frame.extended_data),
       frame.nb_samples)
 
 proc readSamplesFromBuffer(buffer: var AudioBuffer, outputFrame: ptr AVFrame): bool =
@@ -113,7 +113,7 @@ proc readSamplesFromBuffer(buffer: var AudioBuffer, outputFrame: ptr AVFrame): b
     error "Could not make frame writable"
 
   let samplesRead = av_audio_fifo_read(buffer.fifo, cast[ptr pointer](
-      addr outputFrame.data[0]), buffer.frameSize)
+      outputFrame.extended_data), buffer.frameSize)
   if samplesRead != buffer.frameSize:
     return false
 
@@ -283,7 +283,8 @@ proc transcodeAudio*(inputPath, outputPath: string, streamIndex: int32,
 
   var currentPts: int64 = 0
 
-  # Read and process frames
+  # Only this stream is transcoded: let the demuxer skip the video's data.
+  container.setActiveStream(audioStreamIdx)
   while av_read_frame(container.formatContext, packet) >= 0:
     defer: av_packet_unref(packet)
 
@@ -342,7 +343,7 @@ proc transcodeAudio*(inputPath, outputPath: string, streamIndex: int32,
     if av_frame_get_buffer(tailFrame, 0) < 0:
       error "Could not allocate frame buffer"
     if av_audio_fifo_read(audioBuffer.fifo,
-        cast[ptr pointer](addr tailFrame.data[0]),
+        cast[ptr pointer](tailFrame.extended_data),
         remainingSamples) != remainingSamples:
       error "Could not read final samples"
     tailFrame.pts = currentPts

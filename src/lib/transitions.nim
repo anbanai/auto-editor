@@ -1,6 +1,8 @@
 ## The kinds of edit-point transitions, after Premiere Pro's own (its Film
 ## Impact, Morph Cut and Immersive Video sets, and its audio crossfades).
 
+from std/strutils import toLowerAscii
+
 type
   TransitionKind* = enum
     tkDissolve # Cross Dissolve on video, Constant Gain on audio
@@ -45,14 +47,15 @@ type
     tkConstantPower, tkExponentialFade
 
   TransitionInfo* = object
-    id*: string        # the name in v3 files and on the command line
-    name*: string      # Premiere's name
+    id*: string # the name in v3 files and on the command line
+    name*: string # Premiere's name
     matchName*: string # Premiere's internal name, as its OTIO files carry it;
                        # empty for those Premiere no longer reads
 
 const audioKinds* = {tkDissolve, tkConstantPower, tkExponentialFade}
 const videoKinds* = {low(TransitionKind) .. high(TransitionKind)} -
   {tkConstantPower, tkExponentialFade}
+const defaultEase* = 34'f32 ## Premiere's Ease In and Ease Out for a dissolve
 
 func ti(id, name, matchName: string): TransitionInfo =
   TransitionInfo(id: id, name: name, matchName: matchName)
@@ -224,7 +227,7 @@ func kindFromMatchName*(matchName: string, kind: var TransitionKind): bool =
 
 func normalized(name: string): string =
   for ch in name:
-    if ch in {'A' .. 'Z'}: result.add chr(ord(ch) + 32)
+    if ch in {'A' .. 'Z'}: result.add toLowerAscii(ch)
     elif ch in {'a' .. 'z', '0' .. '9', '+'}: result.add ch
 
 func kindFromName*(name: string, video: bool, kind: var TransitionKind): bool =

@@ -1,9 +1,7 @@
 import std/[math, options, strformat]
-
 import ../[av, cache, ffmpeg, log, resampler]
-import ../lib/audioutil
+import ../lib/[audioutil, dnorm16]
 import ../util/[bar, rational]
-import ../lib/dnorm16
 
 when defined(arm64) or defined(aarch64):
   type Vec16x8 {.importc: "int16x8_t", header: "<arm_neon.h>".} = object
@@ -115,7 +113,7 @@ proc newAudioIterator(sampleRate: cint, channelLayout: ptr AVChannelLayout,
   # @ 48kHz read 1602 samples into a 1601-sample buffer).
   result.maxBufferSize = int(ceil(result.exactSize))
   let ret = av_samples_alloc(addr result.readBuffer, nil, result.channelCount,
-                             result.maxBufferSize.cint, result.targetFormat, 0)
+      result.maxBufferSize.cint, result.targetFormat, 0)
   if ret < 0:
     error "Could not allocate read buffer"
 
@@ -264,10 +262,7 @@ proc readChannelPeaks(iter: AudioIterator,
       if v < minV: minV = v
       if v > maxV: maxV = v
       i += iter.channelCount
-    result[outputIndex] = (
-      float32(minV) / 32768.0'f32,
-      float32(maxV) / 32768.0'f32,
-    )
+    result[outputIndex] = (float32(minV) / 32768.0'f32, float32(maxV) / 32768.0'f32)
 
 proc flushResampler(iter: AudioIterator) =
   # Flush the resampler by passing nil frame
@@ -275,7 +270,7 @@ proc flushResampler(iter: AudioIterator) =
 
   for flushedFrame in flushedFrames:
     let ret = av_audio_fifo_write(iter.fifo, cast[pointer](addr flushedFrame.data[0]),
-                                flushedFrame.nb_samples)
+        flushedFrame.nb_samples)
     if ret < flushedFrame.nb_samples:
       error "Could not write flushed data to FIFO"
     av_frame_free(addr flushedFrame)
@@ -298,33 +293,38 @@ iterator channelPeaks*(processor: var AudioProcessor, container: InputContainer,
   var bucketIdx: int64 = 0
   var spb: int64 = 0
 
-  for decodedFrame in container.decode(processor.audioIndex, processor.codecCtx, frame):
-    if processor.`iterator` == nil:
-      processor.`iterator` = newAudioIterator(decodedFrame.sample_rate,
-        addr decodedFrame.ch_layout, processor.chunkDuration)
-      spb = round(processor.chunkDuration * float64(
-          decodedFrame.sample_rate)).int64
-      let tb = audioStream.time_base
-      let ts = bestPts(decodedFrame)
-      let pts = (if ts != AV_NOPTS_VALUE: ts else: 0'i64)
-      firstSamplePos = (pts * int64(decodedFrame.sample_rate) * int64(
-          tb.num)) div int64(tb.den)
-
-    processor.`iterator`.writeFrame(decodedFrame)
-    while processor.`iterator`.hasChunk():
-      yield (firstSamplePos + bucketIdx * spb,
-        processor.`iterator`.readChannelPeaks(channels))
-      bucketIdx += 1
-
-  if processor.`iterator` != nil:
-    processor.`iterator`.flushResampler()
-    while processor.`iterator`.hasChunk():
-      yield (firstSamplePos + bucketIdx * spb,
-        processor.`iterator`.readChannelPeaks(channels))
-      bucketIdx += 1
-    if av_audio_fifo_size(processor.`iterator`.fifo) > 0:
-      yield (firstSamplePos + bucketIdx * spb,
-        processor.`iterator`.readChannelPeaks(channels))
+  var reader = initFrameReader(container, processor.audioIndex,
+    processor.codecCtx, frame)
+  defer: reader.close()
+  var decoded, tailDone = false
+  while true:
+    let iter = processor.`iterator`
+    if iter != nil and iter.hasChunk():
+      discard
+    elif not decoded:
+      if reader.next():
+        if iter == nil:
+          processor.`iterator` = newAudioIterator(frame.sample_rate,
+            addr frame.ch_layout, processor.chunkDuration)
+          spb = round(processor.chunkDuration * float64(
+              frame.sample_rate)).int64
+          let tb = audioStream.time_base
+          let ts = bestPts(frame)
+          let pts = (if ts != AV_NOPTS_VALUE: ts - container.startPts(audioStream)
+            else: 0'i64)
+          firstSamplePos = (pts * int64(frame.sample_rate) * int64(
+              tb.num)) div int64(tb.den)
+        processor.`iterator`.writeFrame(frame)
+      else:
+        decoded = true
+        if iter != nil: iter.flushResampler()
+      continue
+    elif not tailDone and iter != nil and av_audio_fifo_size(iter.fifo) > 0:
+      tailDone = true
+    else:
+      break
+    yield (firstSamplePos + bucketIdx * spb, iter.readChannelPeaks(channels))
+    bucketIdx += 1
 
 iterator loudness*(processor: var AudioProcessor, container: InputContainer): Unorm16 =
   var frame = av_frame_alloc()
@@ -337,23 +337,30 @@ iterator loudness*(processor: var AudioProcessor, container: InputContainer): Un
       processor.`iterator`.cleanup()
     avcodec_free_context(addr processor.codecCtx)
 
-  for decodedFrame in container.decode(processor.audioIndex, processor.codecCtx, frame):
-    if processor.`iterator` == nil:
-      processor.`iterator` = newAudioIterator(decodedFrame.sample_rate,
-        addr decodedFrame.ch_layout, processor.chunkDuration, processor.channel)
-
-    processor.`iterator`.writeFrame(decodedFrame)
-
-    while processor.`iterator`.hasChunk():
-      yield processor.`iterator`.readChunk()
-
-  if processor.`iterator` != nil:
-    processor.`iterator`.flushResampler()
-    while processor.`iterator`.hasChunk():
-      yield processor.`iterator`.readChunk()
-    # Same partial-tail handling as above.
-    if av_audio_fifo_size(processor.`iterator`.fifo) > 0:
-      yield processor.`iterator`.readChunk()
+  var reader = initFrameReader(container, processor.audioIndex,
+    processor.codecCtx, frame)
+  defer: reader.close()
+  var decoded, tailDone = false
+  while true:
+    let iter = processor.`iterator`
+    if iter != nil and iter.hasChunk():
+      discard
+    elif not decoded:
+      if reader.next():
+        if iter == nil:
+          processor.`iterator` = newAudioIterator(frame.sample_rate,
+            addr frame.ch_layout, processor.chunkDuration, processor.channel)
+        processor.`iterator`.writeFrame(frame)
+      else:
+        decoded = true
+        if iter != nil: iter.flushResampler()
+      continue
+    # A partial last chunk still counts.
+    elif not tailDone and iter != nil and av_audio_fifo_size(iter.fifo) > 0:
+      tailDone = true
+    else:
+      break
+    yield iter.readChunk()
 
 proc audio*(bar: Bar, container: InputContainer, path: string, tb: AVRational,
     stream: int16, channel = -1): seq[Unorm16] =
@@ -421,8 +428,8 @@ proc streamPeaks*(input: string, stream, samplesPerBucket: int,
     chunkDuration: samplesPerBucket.float64 / rate.float64)
   if startSample > 0:
     let tb = audioStream.time_base
-    container.seek((startSample * int64(tb.den)) div (int64(rate) * int64(tb.num)),
-      stream = audioStream)
+    container.seek((startSample * int64(tb.den)) div (int64(rate) * int64(tb.num)) +
+      container.startPts(audioStream), stream = audioStream)
     avcodec_flush_buffers(processor.codecCtx)
   let endSample = if lengthSamples < 0: int64.high else: startSample + lengthSamples
   for c in 0 ..< n:
@@ -431,10 +438,10 @@ proc streamPeaks*(input: string, stream, samplesPerBucket: int,
   let bar = initBar(BarType.none) # for the cancel flag
   for (bucketStart, peaks) in processor.channelPeaks(container, audioStream, channels):
     bar.tick(0)
-    if bucketStart + samplesPerBucket <= startSample: continue
-    if bucketStart >= endSample: break
-    for c in 0 ..< min(n, peaks.len):
-      if result[c].firstSample < 0: result[c].firstSample = bucketStart
-      result[c].peaks.add peaks[c]
+    if bucketStart + samplesPerBucket > startSample:
+      if bucketStart >= endSample: break
+      for c in 0 ..< min(n, peaks.len):
+        if result[c].firstSample < 0: result[c].firstSample = bucketStart
+        result[c].peaks.add peaks[c]
   for w in result.mitems:
     if w.firstSample < 0: w.firstSample = startSample

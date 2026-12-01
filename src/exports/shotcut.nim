@@ -1,9 +1,8 @@
-import std/[strformat, strutils]
-
+import std/[sequtils, strformat, strutils]
+import ../[action, ffmpeg, log, timeline]
+import ../lib/[aspect, clock, dnorm16, paths]
+import ../util/[color, rational, xml]
 import ./mlt
-import ../util/xml
-import ../[action, ffmpeg, timeline]
-import ../util/[color, fun, rational]
 
 
 #[
@@ -79,8 +78,10 @@ proc addActionFilters(parent: XmlNode, effects: Actions, clipDur: int,
         ("av.t", $max(effect.dbW, effect.dbH)), ("av.replace", "0")])
     of actPixelate:
       parent.addFilter("avfilter.pixelize", [
-        ("av.width", mltAnimValue(effect, effect.pixWKf, effect.pixWKt, clipDur, fps, asInt = true)),
-        ("av.height", mltAnimValue(effect, effect.pixHKf, effect.pixHKt, clipDur, fps, asInt = true)),
+        ("av.width",
+          mltAnimValue(effect, effect.pixWKf, effect.pixWKt, clipDur, fps, asInt = true)),
+        ("av.height",
+          mltAnimValue(effect, effect.pixHKf, effect.pixHKt, clipDur, fps, asInt = true)),
         ("av.mode", "avg"), ("av.planes", "7")], "", anim(effect))
     of actAberration:
       parent.addFilter("avfilter.rgbashift", [
@@ -90,8 +91,8 @@ proc addActionFilters(parent: XmlNode, effects: Actions, clipDur: int,
         ("av.edge", if effect.abWrap: "wrap" else: "smear")])
     else: discard
 
-func tc(f: int64, tb: AVRational): string =
-  toTimecode(float(f / tb), Code.standard)
+func tc(f: int64, tb: AVRational): string {.inline.} =
+  toTimecode(float(f / tb), standard)
 
 proc addFadeFilters(parent: XmlNode, tl: v3, clip: Clip,
     fadeInDur, fadeOutDur: int64) =
@@ -196,8 +197,8 @@ proc shotcutWriteMlt*(output: string, tl: v3) =
   playlistBin.addProp("xml_retain", "1")
   mlt.add(playlistBin)
 
-  let global_out = toTimecode(float(tl.len / tl.tb), Code.standard)
-  let global_last = toTimecode(float((tl.len - 1) / tl.tb), Code.standard)
+  let global_out = toTimecode(float(tl.len / tl.tb), standard)
+  let global_last = toTimecode(float((tl.len - 1) / tl.tb), standard)
 
   let producer = newElement("producer")
   producer.attrs = {"id": "bg"}.toXmlAttributes()
@@ -224,14 +225,17 @@ proc shotcutWriteMlt*(output: string, tl: v3) =
 
   var clipTagNames: seq[string] = @[]
 
-  var layer: seq[Clip]
+  var base: seq[Clip]
   var transitions: seq[Transition]
   if tl.v.len > 0:
-    layer = tl.v[0]
+    base = tl.v[0]
     if tl.vt.len > 0: transitions = tl.vt[0]
   elif tl.a.len > 0:
-    layer = tl.a[0]
+    base = tl.a[0]
     if tl.at.len > 0: transitions = tl.at[0]
+  # A clip without a source file becomes a blank, so the background shows.
+  transitions = sourcedTransitions(base, transitions)
+  let layer = base.filterIt(it.src != nil)
   let plan = transitionPlan(layer, transitions)
 
   # A centered dissolve becomes a Shotcut same-track transition: the entries of
@@ -241,9 +245,9 @@ proc shotcutWriteMlt*(output: string, tl: v3) =
   # dissolves become fade filters on the clip itself.
   type ClipPlan = object
     entryIn, entryOut: int64 # source frames the plain entry still covers
-    postroll: int64          # extra source frames the chain must expose
+    postroll: int64 # extra source frames the chain must expose
     fadeInDur, fadeOutDur: int64
-    outCenter: int           # centered transition leaving this clip, or -1
+    outCenter: int # centered transition leaving this clip, or -1
 
   var plans = newSeq[ClipPlan](layer.len)
   for i, clip in layer:
@@ -277,66 +281,72 @@ proc shotcutWriteMlt*(output: string, tl: v3) =
   # because the MLT XML parser cannot resolve forward references.
   var transitionTags = newSeq[string](layer.len)
   for i, clip in layer:
-    if plans[i].outCenter == -1: continue
-    let t = transitions[plans[i].outCenter]
-    let next = layer[i + 1]
-    let h = min(t.dur div 2, next.offset)
-    let h2 = t.dur - t.dur div 2
+    if plans[i].outCenter != -1:
+      let t = transitions[plans[i].outCenter]
+      let next = layer[i + 1]
+      let h = min(t.dur div 2, next.offset)
+      let h2 = t.dur - t.dur div 2
 
-    let tag = &"transition{i}"
-    transitionTags[i] = tag
-    let tagA = tag & "a"
-    let tagB = tag & "b"
-    mlt.addSourceProducer(tl, tagA, clip,
-      clip.offset + clip.dur + plans[i].postroll, 0, 0)
-    mlt.addSourceProducer(tl, tagB, next, next.offset + next.dur, 0, 0)
+      let tag = &"transition{i}"
+      transitionTags[i] = tag
+      let tagA = tag & "a"
+      let tagB = tag & "b"
+      mlt.addSourceProducer(tl, tagA, clip,
+        clip.offset + clip.dur + plans[i].postroll, 0, 0)
+      mlt.addSourceProducer(tl, tagB, next, next.offset + next.dur, 0, 0)
 
-    let tr = newElement("tractor")
-    tr.attrs = {"id": tag, "in": "00:00:00.000",
-      "out": tc(h + h2 - 1, tb)}.toXmlAttributes()
-    tr.addProp("shotcut:transition", "lumaMix")
+      let tr = newElement("tractor")
+      tr.attrs = {"id": tag, "in": "00:00:00.000",
+        "out": tc(h + h2 - 1, tb)}.toXmlAttributes()
+      tr.addProp("shotcut:transition", "lumaMix")
 
-    var track = newElement("track")
-    track.attrs = {"producer": tagA,
-      "in": tc(clip.offset + clip.dur - h, tb),
-      "out": tc(clip.offset + clip.dur + h2 - 1, tb)}.toXmlAttributes()
-    tr.add(track)
-    track = newElement("track")
-    track.attrs = {"producer": tagB,
-      "in": tc(next.offset - h, tb),
-      "out": tc(next.offset + h2 - 1, tb)}.toXmlAttributes()
-    tr.add(track)
+      var track = newElement("track")
+      track.attrs = {"producer": tagA,
+        "in": tc(clip.offset + clip.dur - h, tb),
+        "out": tc(clip.offset + clip.dur + h2 - 1, tb)}.toXmlAttributes()
+      tr.add(track)
+      track = newElement("track")
+      track.attrs = {"producer": tagB,
+        "in": tc(next.offset - h, tb),
+        "out": tc(next.offset + h2 - 1, tb)}.toXmlAttributes()
+      tr.add(track)
 
-    # Frames inside the sub-tractor carry 0-based positions. A transition
-    # without explicit in/out computes its progress against the b-producer's
-    # full source range instead, which breaks the fade ramp.
-    let trIo = {"in": "00:00:00.000",
-      "out": tc(h + h2 - 1, tb)}.toXmlAttributes()
-    if tl.v.len > 0:
-      let luma = newElement("transition")
-      luma.attrs = trIo
-      luma.addProp("a_track", "0")
-      luma.addProp("b_track", "1")
-      luma.addProp("factory", "loader")
-      luma.addProp("mlt_service", "luma")
-      tr.add(luma)
-    if tl.a.len > 0:
-      let mix = newElement("transition")
-      mix.attrs = trIo
-      mix.addProp("a_track", "0")
-      mix.addProp("b_track", "1")
-      mix.addProp("start", "-1")
-      mix.addProp("accepts_blanks", "1")
-      mix.addProp("mlt_service", "mix")
-      tr.add(mix)
-    mlt.add(tr)
+      # Frames inside the sub-tractor carry 0-based positions. A transition
+      # without explicit in/out computes its progress against the b-producer's
+      # full source range instead, which breaks the fade ramp.
+      let trIo = {"in": "00:00:00.000",
+        "out": tc(h + h2 - 1, tb)}.toXmlAttributes()
+      if tl.v.len > 0:
+        let luma = newElement("transition")
+        luma.attrs = trIo
+        luma.addProp("a_track", "0")
+        luma.addProp("b_track", "1")
+        luma.addProp("factory", "loader")
+        luma.addProp("mlt_service", "luma")
+        tr.add(luma)
+      if tl.a.len > 0:
+        let mix = newElement("transition")
+        mix.attrs = trIo
+        mix.addProp("a_track", "0")
+        mix.addProp("b_track", "1")
+        mix.addProp("start", "-1")
+        mix.addProp("accepts_blanks", "1")
+        mix.addProp("mlt_service", "mix")
+        tr.add(mix)
+      mlt.add(tr)
 
   let main_playlist = newElement("playlist")
   main_playlist.attrs = {"id": "playlist0"}.toXmlAttributes()
   main_playlist.addProp("shotcut:video", "1")
   main_playlist.addProp("shotcut:name", "V1")
 
+  var cursor = 0'i64
   for i, clip in layer:
+    if clip.start > cursor:
+      let blank = newElement("blank")
+      blank.attrs = {"length": tc(clip.start - cursor, tb)}.toXmlAttributes()
+      main_playlist.add(blank)
+    cursor = clip.start + clip.dur
     if plans[i].entryOut >= plans[i].entryIn:
       let playlist_entry = newElement("entry")
       playlist_entry.attrs = {
@@ -368,6 +378,21 @@ proc shotcutWriteMlt*(output: string, tl: v3) =
 
   tractor.addProp("shotcut", "1")
   tractor.addProp("shotcut:projectAudioChannels", "2")
+
+  # Shotcut's markers: a list of numbered property sets, each a text, a color
+  # and clock times that are equal for a point. It has no place for a note.
+  if tl.markers.len > 0:
+    let markers = newElement("properties")
+    markers.attrs = {"name": "shotcut:markers"}.toXmlAttributes()
+    for i, m in tl.markers:
+      let marker = newElement("properties")
+      marker.attrs = {"name": $i}.toXmlAttributes()
+      marker.addProp("text", m.name)
+      marker.addProp("start", tc(m.start, tl.tb))
+      marker.addProp("end", tc(m.start + m.dur, tl.tb))
+      marker.addProp("color", m.color.hex)
+      markers.add marker
+    tractor.add markers
 
   let bg_track = newElement("track")
   bg_track.attrs = {"producer": "background"}.toXmlAttributes()
