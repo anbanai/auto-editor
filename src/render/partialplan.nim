@@ -108,15 +108,13 @@ proc supportsStream(input: InputContainer, stream: ptr AVStream,
     encoder: ptr AVCodec, codecId: AVCodecID): bool =
   let pixelFormat = AVPixelFormat(stream.codecpar.format)
   if codecId == ID_H264:
-    h264SupportsPartialLossless(stream.codecpar.format,
+    h264SupportsPartialLossless(stream.codecpar.format, encoder,
       sourceHeader(input, stream, codecId))
   elif codecId == ID_HEVC:
     hevcSupportsPartialLossless(stream.codecpar.format, encoder,
       sourceHeader(input, stream, codecId))
-  elif codecId == ID_VP9:
-    pixelFormat == AV_PIX_FMT_YUV420P
-  elif codecId == ID_AV1:
-    encoder.encoderSupports(pixelFormat)
+  elif codecId == ID_VP9 or codecId == ID_AV1:
+    encoder.encodeFormat(pixelFormat) != AV_PIX_FMT_NONE
   else:
     false
 
@@ -263,11 +261,13 @@ proc initPartialEncoder(video: VideoSettings, par: ptr AVCodecParameters,
   var (_, encoder) = initEncoder(video.codec)
   encoder.width = par.width
   encoder.height = par.height
-  encoder.pix_fmt = AVPixelFormat(par.format)
+  encoder.pix_fmt = encoder.codec.encodeFormat(AVPixelFormat(par.format))
   encoder.time_base = frameTb
   encoder.framerate = fps
   encoder.sample_aspect_ratio = par.sample_aspect_ratio
-  encoder.color_range = par.color_range
+  encoder.color_range =
+    if encoder.pix_fmt == AVPixelFormat(par.format): par.color_range
+    else: 2 # AVCOL_RANGE_JPEG, which the source's format said by name
   encoder.color_primaries = par.color_primaries
   encoder.color_trc = par.color_trc
   encoder.colorspace = par.color_space
@@ -310,9 +310,15 @@ func holdsFrames(tb, frameTb: AVRational): bool =
   ## don't for 30 fps: a frame is 33 or 34 of them.
   (frameTb.num.int64 * tb.den.int64) mod (frameTb.den.int64 * tb.num.int64) == 0
 
-proc makePartialLossless*(output: var OutputContainer, tl: v3, video: VideoSettings,
+proc makePartialLossless*(output: var OutputContainer, timeline: ptr v3,
+    video: VideoSettings,
     spans: seq[SmartSpan], keyframes: seq[int64], codecId: AVCodecID):
     (ptr AVStream, iterator(): (ptr AVPacket, int64)) =
+  # What this returns outlives the call, and capturing a timeline would copy
+  # it whole. So it is borrowed, by a pointer the caller takes: the address of
+  # a `v3` parameter can be that of a temporary made for the call. The caller
+  # keeps the timeline alive and unmoved until done with the result.
+  template tl: v3 = timeline[]
   let label = codecId.codecLabel
   let isNal = codecId.isNalCodec
   let sourcePath = tl.v[0][0].src[]
@@ -519,6 +525,11 @@ proc makePartialLossless*(output: var OutputContainer, tl: v3, video: VideoSetti
               # A WebCodecs decoder hands over whatever layout the browser
               # picked (NV12 from hardware decoders), while the encoder was
               # opened for the stream's own format.
+              if AVPixelFormat(frame.format).limitedTwin == encoder.pix_fmt:
+                # The same planes under the name the encoder takes; converting
+                # would squeeze them into limited range.
+                frame.format = encoder.pix_fmt.cint
+                frame.color_range = encoder.color_range
               src = frame.reformat(encoder.pix_fmt)
               if lastDecoded != nil:
                 av_frame_free(addr lastDecoded)

@@ -80,28 +80,6 @@ proc hevcInBandParameterSets*(data: ptr uint8, size: int): seq[uint8] =
     result.add sets[pos + 4 ..< pos + 4 + n]
     pos += 4 + n
 
-type BitReader = object
-  data: seq[uint8]
-  pos: int
-
-proc bit(r: var BitReader): int =
-  if r.pos >= r.data.len * 8:
-    raise newException(ValueError, "SPS ends early")
-  result = int((r.data[r.pos shr 3] shr (7 - (r.pos and 7))) and 1)
-  inc r.pos
-
-proc bits(r: var BitReader, n: int): int =
-  for _ in 0..<n:
-    result = result shl 1 or r.bit
-
-proc ue(r: var BitReader): int =
-  var zeros = 0
-  while r.bit == 0:
-    inc zeros
-    if zeros > 31:
-      raise newException(ValueError, "bad Exp-Golomb code")
-  (1 shl zeros) - 1 + r.bits(zeros)
-
 proc annexBToHvcC*(data: ptr uint8, size: int): seq[uint8] =
   ## An hvcC record with four-byte lengths for Annex B parameter sets, or
   ## nothing without a VPS, SPS and PPS. Its header fields come from the SPS.
@@ -124,49 +102,39 @@ proc annexBToHvcC*(data: ptr uint8, size: int): seq[uint8] =
     if list.len > 0xffff or list.anyIt(it.len > 0xffff):
       return
 
-  var r = BitReader()
-  var zeros = 0
-  for b in sps[2 .. ^1]: # drop emulation prevention bytes
-    if zeros >= 2 and b == 3:
-      zeros = 0
-    else:
-      zeros = (if b == 0: zeros + 1 else: 0)
-      r.data.add b
+  var r = rbspReader(sps, 2)
   if r.data.len < 13:
     return
-  try:
-    discard r.bits(4) # sps_video_parameter_set_id
-    let maxSubLayers = r.bits(3)
-    let nesting = r.bit
-    let ptl = r.data[1 .. 12] # general profile, tier, flags and level
-    r.pos += 96
-    var profilePresent, levelPresent: array[8, bool]
-    for i in 0..<maxSubLayers:
-      profilePresent[i] = r.bit == 1
-      levelPresent[i] = r.bit == 1
-    if maxSubLayers > 0:
-      r.pos += 2 * (8 - maxSubLayers)
-    for i in 0..<maxSubLayers:
-      if profilePresent[i]: r.pos += 88
-      if levelPresent[i]: r.pos += 8
-    discard r.ue # sps_seq_parameter_set_id
-    let chroma = r.ue
-    if chroma == 3: discard r.bit
-    discard r.ue
-    discard r.ue
-    if r.bit == 1:
-      for _ in 0..3: discard r.ue
-    let lumaDepth = r.ue
-    let chromaDepth = r.ue
-    if chroma > 3 or lumaDepth > 7 or chromaDepth > 7:
-      return
-    result = @[1'u8]
-    result.add ptl
-    result.add [0xf0'u8, 0, 0xfc, 0xfc or uint8(chroma),
-      0xf8 or uint8(lumaDepth), 0xf8 or uint8(chromaDepth), 0, 0,
-      uint8((maxSubLayers + 1) shl 3 or nesting shl 2 or 3), 3]
-  except ValueError:
+  discard r.bits(4) # sps_video_parameter_set_id
+  let maxSubLayers = r.bits(3)
+  let nesting = r.bit
+  let ptl = r.data[1 .. 12] # general profile, tier, flags and level
+  r.pos += 96
+  var profilePresent, levelPresent: array[8, bool]
+  for i in 0..<maxSubLayers:
+    profilePresent[i] = r.bit == 1
+    levelPresent[i] = r.bit == 1
+  if maxSubLayers > 0:
+    r.pos += 2 * (8 - maxSubLayers)
+  for i in 0..<maxSubLayers:
+    if profilePresent[i]: r.pos += 88
+    if levelPresent[i]: r.pos += 8
+  discard r.ue # sps_seq_parameter_set_id
+  let chroma = r.ue
+  if chroma == 3: discard r.bit
+  discard r.ue
+  discard r.ue
+  if r.bit == 1:
+    for _ in 0..3: discard r.ue
+  let lumaDepth = r.ue
+  let chromaDepth = r.ue
+  if r.failed or chroma > 3 or lumaDepth > 7 or chromaDepth > 7:
     return
+  result = @[1'u8]
+  result.add ptl
+  result.add [0xf0'u8, 0, 0xfc, 0xfc or uint8(chroma),
+    0xf8 or uint8(lumaDepth), 0xf8 or uint8(chromaDepth), 0, 0,
+    uint8((maxSubLayers + 1) shl 3 or nesting shl 2 or 3), 3]
   for i, list in nals:
     result.add [uint8(32 + i), uint8(list.len shr 8), uint8(list.len and 0xff)]
     for nal in list:
@@ -214,7 +182,8 @@ proc hevcSupportsPartialLossless*(format: cint, encoder: ptr AVCodec,
     header: seq[uint8]): bool =
   ## `header` is the stream's extradata, or its in-band parameter sets when
   ## it has none (MPEG-TS).
-  if not encoder.encoderSupports(AVPixelFormat(format)) or header.len == 0:
+  if encoder.encodeFormat(AVPixelFormat(format)) == AV_PIX_FMT_NONE or
+      header.len == 0:
     return false
   let extra = addr header[0]
   # Annex B sources get their samples and an hvcC rewritten as they copy.
