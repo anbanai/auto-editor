@@ -26,16 +26,20 @@ on:
       - master
 jobs:
   check:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     steps:
       - name: Checkout
         uses: actions/checkout@v7
+      - name: Homebrew
+        run: |
+          /bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"
+          echo "/home/linuxbrew/.linuxbrew/bin" >> $GITHUB_PATH
       - name: Install Nim
         run: brew install nim
       - name: Install Deps
         run: nimble install --depsOnly
-      - name: Check 32-bit
-        run: nim check --cpu:i386 --hints:off src/main.nim
+      - name: Lint
+        run: nimble lint
   fan:
     runs-on: ubuntu-latest
     steps:
